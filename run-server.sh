@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
+set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SERVER_DIR="$SCRIPT_DIR/.."
+echo "==================================================="
+echo "  STARTING HUST ONLINE EXAM SERVER"
+echo "==================================================="
 
-echo "==================================================="
-echo "[START] Compiling & Launching C Server (Linux/POSIX)"
-echo "==================================================="
-cd "$SERVER_DIR" || exit 1
+cd "$SCRIPT_DIR/server_c"
 make
-./server 8888 exam_system.db
+
+echo "Starting C Server on Port 8888..."
+./server 8888 ../exam_system.db

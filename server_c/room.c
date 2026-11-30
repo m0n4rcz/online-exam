@@ -18,6 +18,8 @@ static ExamRoom rooms[MAX_ROOMS];
 static int room_count = 0;
 static pthread_mutex_t room_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static cJSON* grade_participant_locked(ExamRoom *r, int p_idx, bool is_early, bool notify_others);
+
 static void generate_room_code(char *out_code) {
     const char chars[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     for (int i = 0; i < 6; i++) {
@@ -73,6 +75,70 @@ cJSON* room_get_list_json(void) {
     return root;
 }
 
+cJSON* room_get_completed_result_json(const char *room_code) {
+    if (!room_code || strlen(room_code) == 0) return NULL;
+    char room_name[128] = "Phòng thi";
+    char topic[64] = "ALL";
+    char difficulty[32] = "ALL";
+    char status[32] = "FINISHED";
+    int q_count = 0;
+    int dur_min = 0;
+    long long created_at = 0;
+    bool found_in_mem = false;
+
+    pthread_mutex_lock(&room_mutex);
+    ExamRoom *r = room_get(room_code);
+    if (r) {
+        found_in_mem = true;
+        strncpy(room_name, r->room_name, sizeof(room_name) - 1);
+        strncpy(topic, r->topic, sizeof(topic) - 1);
+        strncpy(difficulty, r->difficulty, sizeof(difficulty) - 1);
+        strncpy(status, r->status, sizeof(status) - 1);
+        q_count = r->full_question_count > 0 ? r->full_question_count : r->question_count;
+        dur_min = r->duration_minutes;
+        created_at = r->created_at;
+    }
+    pthread_mutex_unlock(&room_mutex);
+
+    cJSON *results = db_get_room_results(room_code, created_at);
+    if (!found_in_mem && cJSON_GetArraySize(results) == 0) {
+        cJSON_Delete(results);
+        return NULL;
+    }
+
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "success", true);
+    cJSON_AddStringToObject(res, "roomCode", room_code);
+    cJSON_AddStringToObject(res, "roomName", room_name);
+    cJSON_AddStringToObject(res, "topic", topic);
+    cJSON_AddStringToObject(res, "difficulty", difficulty);
+    cJSON_AddStringToObject(res, "status", status);
+    cJSON_AddNumberToObject(res, "questionCount", q_count);
+    cJSON_AddNumberToObject(res, "durationMinutes", dur_min);
+    cJSON_AddItemToObject(res, "results", results);
+    return res;
+}
+
+cJSON* room_get_participants_json(const char *room_code) {
+    pthread_mutex_lock(&room_mutex);
+    cJSON *part_arr = cJSON_CreateArray();
+    ExamRoom *r = room_get(room_code);
+    if (r) {
+        for (int i = 0; i < r->participant_count; i++) {
+            cJSON *p = cJSON_CreateObject();
+            cJSON_AddStringToObject(p, "username", r->participants[i].username);
+            cJSON_AddStringToObject(p, "displayName", r->participants[i].display_name);
+            cJSON_AddBoolToObject(p, "host", r->participants[i].is_host);
+            cJSON_AddBoolToObject(p, "ready", r->participants[i].is_ready);
+            cJSON_AddBoolToObject(p, "submitted", r->participants[i].is_submitted);
+            cJSON_AddBoolToObject(p, "connected", r->participants[i].is_connected);
+            cJSON_AddItemToArray(part_arr, p);
+        }
+    }
+    pthread_mutex_unlock(&room_mutex);
+    return part_arr;
+}
+
 static void broadcast_room_update(ExamRoom *r) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "roomCode", r->room_code);
@@ -85,6 +151,7 @@ static void broadcast_room_update(ExamRoom *r) {
         cJSON_AddBoolToObject(p, "host", r->participants[i].is_host);
         cJSON_AddBoolToObject(p, "ready", r->participants[i].is_ready);
         cJSON_AddBoolToObject(p, "submitted", r->participants[i].is_submitted);
+        cJSON_AddBoolToObject(p, "connected", r->participants[i].is_connected);
         cJSON_AddItemToArray(part_arr, p);
     }
     cJSON_AddItemToObject(root, "participants", part_arr);
@@ -131,21 +198,44 @@ ExamRoom* room_create(const char *name, int duration_min, int q_count,
                       const char *host_user, const char *host_name, int host_socket) {
     pthread_mutex_lock(&room_mutex);
     if (room_count >= MAX_ROOMS) {
-        pthread_mutex_unlock(&room_mutex);
-        return NULL;
+        // Evict the oldest empty FINISHED room if pool is full
+        int evict_idx = -1;
+        for (int i = 0; i < room_count; i++) {
+            if (strcmp(rooms[i].status, "FINISHED") == 0 && rooms[i].participant_count == 0) {
+                evict_idx = i;
+                break;
+            }
+        }
+        if (evict_idx >= 0) {
+            for (int j = evict_idx; j < room_count - 1; j++) {
+                rooms[j] = rooms[j + 1];
+            }
+            memset(&rooms[room_count - 1], 0, sizeof(ExamRoom));
+            room_count--;
+        } else {
+            pthread_mutex_unlock(&room_mutex);
+            return NULL;
+        }
     }
+
+    char unique_code[16];
+    int attempts = 0;
+    do {
+        generate_room_code(unique_code);
+        attempts++;
+    } while (room_get(unique_code) != NULL && attempts < 100);
 
     ExamRoom *r = &rooms[room_count++];
     memset(r, 0, sizeof(ExamRoom));
-    generate_room_code(r->room_code);
+    strncpy(r->room_code, unique_code, sizeof(r->room_code) - 1);
     strncpy(r->room_name, (name && strlen(name) > 0) ? name : "Exam Room", sizeof(r->room_name) - 1);
     strncpy(r->host_username, host_user, sizeof(r->host_username) - 1);
     strncpy(r->host_display_name, (host_name && strlen(host_name) > 0) ? host_name : host_user, sizeof(r->host_display_name) - 1);
     strncpy(r->topic, (topic && strlen(topic) > 0) ? topic : "ALL", sizeof(r->topic) - 1);
     strncpy(r->difficulty, (difficulty && strlen(difficulty) > 0) ? difficulty : "ALL", sizeof(r->difficulty) - 1);
     r->duration_minutes = duration_min > 0 ? duration_min : 10;
-    r->question_count = q_count > 0 ? q_count : 5;
-    r->max_participants = max_p > 0 ? max_p : 30;
+    r->question_count = q_count > 0 ? (q_count > MAX_ROOM_QUESTIONS ? MAX_ROOM_QUESTIONS : q_count) : 5;
+    r->max_participants = max_p > 0 ? (max_p > MAX_PARTICIPANTS_PER_ROOM ? MAX_PARTICIPANTS_PER_ROOM : max_p) : 30;
     if (password) strncpy(r->room_password, password, sizeof(r->room_password) - 1);
     strcpy(r->status, "NOT_STARTED");
     r->created_at = (long long)time(NULL) * 1000;
@@ -156,6 +246,7 @@ ExamRoom* room_create(const char *name, int duration_min, int q_count,
     strncpy(r->participants[0].display_name, r->host_display_name, sizeof(r->participants[0].display_name) - 1);
     r->participants[0].is_host = true;
     r->participants[0].is_ready = true;
+    r->participants[0].is_connected = true;
     r->participants[0].socket_fd = host_socket;
 
     pthread_mutex_unlock(&room_mutex);
@@ -195,6 +286,7 @@ bool room_add_participant(const char *room_code, const char *username, const cha
     for (int i = 0; i < r->participant_count; i++) {
         if (strcasecmp(r->participants[i].username, username) == 0) {
             r->participants[i].socket_fd = socket_fd;
+            r->participants[i].is_connected = true;
             broadcast_room_update(r);
             pthread_mutex_unlock(&room_mutex);
             return true;
@@ -208,11 +300,46 @@ bool room_add_participant(const char *room_code, const char *username, const cha
     p->is_host = false;
     p->is_ready = false;
     p->is_submitted = false;
+    p->is_connected = true;
     p->socket_fd = socket_fd;
 
     broadcast_room_update(r);
     pthread_mutex_unlock(&room_mutex);
     return true;
+}
+
+static void remove_participant_locked(ExamRoom *r, int idx) {
+    if (!r || idx < 0 || idx >= r->participant_count) return;
+    bool was_host = r->participants[idx].is_host;
+    for (int i = idx; i < r->participant_count - 1; i++) {
+        r->participants[i] = r->participants[i + 1];
+        r->user_answers[i] = r->user_answers[i + 1];
+    }
+    memset(&r->participants[r->participant_count - 1], 0, sizeof(Participant));
+    memset(&r->user_answers[r->participant_count - 1], 0, sizeof(ParticipantAnswers));
+    r->participant_count--;
+
+    if (r->participant_count == 0) {
+        r->is_timer_running = false;
+        if (strcmp(r->status, "FINISHED") != 0) {
+            int r_idx = (int)(r - rooms);
+            for (int j = r_idx; j < room_count - 1; j++) {
+                rooms[j] = rooms[j + 1];
+            }
+            memset(&rooms[room_count - 1], 0, sizeof(ExamRoom));
+            room_count--;
+        }
+    } else {
+        if (was_host) {
+            r->participants[0].is_host = true;
+            r->participants[0].is_ready = true;
+            memset(r->host_username, 0, sizeof(r->host_username));
+            memset(r->host_display_name, 0, sizeof(r->host_display_name));
+            strncpy(r->host_username, r->participants[0].username, sizeof(r->host_username) - 1);
+            strncpy(r->host_display_name, r->participants[0].display_name, sizeof(r->host_display_name) - 1);
+        }
+        broadcast_room_update(r);
+    }
 }
 
 bool room_remove_participant(const char *room_code, const char *username) {
@@ -232,14 +359,173 @@ bool room_remove_participant(const char *room_code, const char *username) {
     }
 
     if (idx >= 0) {
-        for (int i = idx; i < r->participant_count - 1; i++) {
-            r->participants[i] = r->participants[i + 1];
-        }
-        r->participant_count--;
-        broadcast_room_update(r);
+        remove_participant_locked(r, idx);
     }
     pthread_mutex_unlock(&room_mutex);
     return true;
+}
+
+void room_handle_disconnect(const char *room_code, const char *username) {
+    if (!room_code || !username) return;
+    pthread_mutex_lock(&room_mutex);
+    ExamRoom *r = room_get(room_code);
+    if (!r) {
+        pthread_mutex_unlock(&room_mutex);
+        return;
+    }
+
+    int idx = -1;
+    for (int i = 0; i < r->participant_count; i++) {
+        if (strcasecmp(r->participants[i].username, username) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        pthread_mutex_unlock(&room_mutex);
+        return;
+    }
+
+    if (strcmp(r->status, "NOT_STARTED") == 0) {
+        remove_participant_locked(r, idx);
+    } else {
+        // Keep participant slot and in-flight answers during IN_PROGRESS / FINISHED
+        r->participants[idx].is_connected = false;
+        r->participants[idx].socket_fd = -1;
+        printf("[ROOM] Preserving seat for disconnected user %s in room %s (%s)\n",
+               username, r->room_code, r->status);
+        broadcast_room_update(r);
+    }
+    pthread_mutex_unlock(&room_mutex);
+}
+
+bool room_find_active_for_user(const char *username, char *out_room_code, size_t max_len) {
+    if (!username || !out_room_code || max_len == 0) return false;
+    out_room_code[0] = '\0';
+    pthread_mutex_lock(&room_mutex);
+    for (int i = 0; i < room_count; i++) {
+        if (strcmp(rooms[i].status, "IN_PROGRESS") == 0) {
+            for (int j = 0; j < rooms[i].participant_count; j++) {
+                if (strcasecmp(rooms[i].participants[j].username, username) == 0 &&
+                    !rooms[i].participants[j].is_submitted) {
+                    strncpy(out_room_code, rooms[i].room_code, max_len - 1);
+                    out_room_code[max_len - 1] = '\0';
+                    pthread_mutex_unlock(&room_mutex);
+                    return true;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&room_mutex);
+    return false;
+}
+
+cJSON* room_reconnect_participant(const char *room_code, const char *username, int new_socket_fd, char *out_room_code, size_t max_len) {
+    if (!username) return NULL;
+    if (out_room_code && max_len > 0) out_room_code[0] = '\0';
+
+    pthread_mutex_lock(&room_mutex);
+    ExamRoom *r = NULL;
+    int p_idx = -1;
+
+    if (room_code && strlen(room_code) > 0) {
+        r = room_get(room_code);
+        if (r) {
+            for (int j = 0; j < r->participant_count; j++) {
+                if (strcasecmp(r->participants[j].username, username) == 0) {
+                    p_idx = j;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < room_count && !r; i++) {
+            if (strcmp(rooms[i].status, "IN_PROGRESS") == 0) {
+                for (int j = 0; j < rooms[i].participant_count; j++) {
+                    if (strcasecmp(rooms[i].participants[j].username, username) == 0 &&
+                        !rooms[i].participants[j].is_submitted) {
+                        r = &rooms[i];
+                        p_idx = j;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    cJSON *res = cJSON_CreateObject();
+    if (!r || p_idx < 0) {
+        cJSON_AddBoolToObject(res, "success", true);
+        cJSON_AddBoolToObject(res, "reconnectedToRoom", false);
+        cJSON_AddStringToObject(res, "message", "No active exam session found");
+        pthread_mutex_unlock(&room_mutex);
+        return res;
+    }
+
+    if (strcmp(r->status, "IN_PROGRESS") != 0 || r->participants[p_idx].is_submitted) {
+        cJSON_AddBoolToObject(res, "success", true);
+        cJSON_AddBoolToObject(res, "reconnectedToRoom", false);
+        cJSON_AddBoolToObject(res, "alreadySubmitted", r->participants[p_idx].is_submitted);
+        cJSON_AddStringToObject(res, "roomStatus", r->status);
+        cJSON_AddStringToObject(res, "message", "Exam has already ended or been submitted");
+        pthread_mutex_unlock(&room_mutex);
+        return res;
+    }
+
+    // Restore live socket & online state
+    r->participants[p_idx].socket_fd = new_socket_fd;
+    r->participants[p_idx].is_connected = true;
+    if (out_room_code && max_len > 0) {
+        strncpy(out_room_code, r->room_code, max_len - 1);
+        out_room_code[max_len - 1] = '\0';
+    }
+
+    cJSON_AddBoolToObject(res, "success", true);
+    cJSON_AddBoolToObject(res, "reconnectedToRoom", true);
+    cJSON_AddStringToObject(res, "roomCode", r->room_code);
+    cJSON_AddStringToObject(res, "roomName", r->room_name);
+    cJSON_AddStringToObject(res, "hostUsername", r->host_username);
+    cJSON_AddNumberToObject(res, "durationMinutes", r->duration_minutes);
+    cJSON_AddNumberToObject(res, "durationSeconds", r->duration_minutes * 60);
+    cJSON_AddNumberToObject(res, "secondsRemaining", r->seconds_remaining);
+
+    cJSON *q_arr = cJSON_CreateArray();
+    for (int i = 0; i < r->full_question_count; i++) {
+        cJSON *q = cJSON_CreateObject();
+        cJSON_AddNumberToObject(q, "id", r->full_questions[i].id);
+        cJSON_AddNumberToObject(q, "questionNumber", i + 1);
+        cJSON_AddStringToObject(q, "content", r->full_questions[i].content);
+        cJSON_AddStringToObject(q, "optionA", r->full_questions[i].option_a);
+        cJSON_AddStringToObject(q, "optionB", r->full_questions[i].option_b);
+        cJSON_AddStringToObject(q, "optionC", r->full_questions[i].option_c);
+        cJSON_AddStringToObject(q, "optionD", r->full_questions[i].option_d);
+        cJSON_AddStringToObject(q, "category", r->full_questions[i].category);
+        cJSON_AddStringToObject(q, "difficulty", r->full_questions[i].difficulty);
+        cJSON_AddItemToArray(q_arr, q);
+    }
+    cJSON_AddItemToObject(res, "questions", q_arr);
+
+    // Restore previously recorded answers
+    cJSON *saved = cJSON_CreateObject();
+    ParticipantAnswers *pa = NULL;
+    for (int i = 0; i < r->participant_count; i++) {
+        if (strcasecmp(r->user_answers[i].username, username) == 0) {
+            pa = &r->user_answers[i];
+            break;
+        }
+    }
+    if (pa) {
+        for (int k = 0; k < pa->answer_count; k++) {
+            char key[32];
+            snprintf(key, sizeof(key), "%d", pa->answers[k].question_id);
+            cJSON_AddStringToObject(saved, key, pa->answers[k].selected_option);
+        }
+    }
+    cJSON_AddItemToObject(res, "savedAnswers", saved);
+
+    broadcast_room_update(r);
+    pthread_mutex_unlock(&room_mutex);
+    return res;
 }
 
 bool room_toggle_ready(const char *room_code, const char *username) {
@@ -292,10 +578,19 @@ static void* room_timer_worker(void *arg) {
         if (sec <= 0) {
             strcpy(r->status, "FINISHED");
             r->is_timer_running = false;
-            // Broadcast exam ended
+            // Broadcast exam ended to connected participants, and auto-grade disconnected ones
             for (int i = 0; i < r->participant_count; i++) {
-                if (r->participants[i].socket_fd > 0) {
-                    send_packet(r->participants[i].socket_fd, OP_EVENT_EXAM_ENDED, STATUS_OK, "{\"message\":\"Time expired!\"}");
+                if (r->participants[i].socket_fd > 0 && r->participants[i].is_connected) {
+                    if (!r->participants[i].is_submitted) {
+                        send_packet(r->participants[i].socket_fd, OP_EVENT_EXAM_ENDED, STATUS_OK, "{\"message\":\"Time expired!\"}");
+                    }
+                } else if (!r->participants[i].is_submitted) {
+                    cJSON *auto_res = grade_participant_locked(r, i, false, false);
+                    if (auto_res) {
+                        printf("[EXAM] Auto-graded disconnected user %s on time expiry in room %s\n",
+                               r->participants[i].username, r->room_code);
+                        cJSON_Delete(auto_res);
+                    }
                 }
             }
             pthread_mutex_unlock(&room_mutex);
@@ -321,6 +616,20 @@ bool room_start_exam(const char *room_code, const char *host_username, char **ou
         return false;
     }
 
+    if (strcmp(r->status, "NOT_STARTED") != 0) {
+        pthread_mutex_unlock(&room_mutex);
+        if (out_error) *out_error = strdup("Exam has already started or finished!");
+        return false;
+    }
+
+    for (int i = 0; i < r->participant_count; i++) {
+        if (!r->participants[i].is_host && !r->participants[i].is_ready) {
+            pthread_mutex_unlock(&room_mutex);
+            if (out_error) *out_error = strdup("All participants must be ready before starting!");
+            return false;
+        }
+    }
+
     // Sample questions from database
     Question *qs = NULL;
     int fetched = db_get_questions(r->topic, r->difficulty, r->question_count, &qs);
@@ -330,6 +639,9 @@ bool room_start_exam(const char *room_code, const char *host_username, char **ou
         return false;
     }
 
+    if (fetched > MAX_ROOM_QUESTIONS) {
+        fetched = MAX_ROOM_QUESTIONS;
+    }
     r->full_question_count = fetched;
     for (int i = 0; i < fetched; i++) {
         r->full_questions[i] = qs[i];
@@ -350,6 +662,7 @@ bool room_start_exam(const char *room_code, const char *host_username, char **ou
     // 2. Broadcast sanitized EXAM_INIT_DATA
     cJSON *init_obj = cJSON_CreateObject();
     cJSON_AddStringToObject(init_obj, "roomCode", r->room_code);
+    cJSON_AddStringToObject(init_obj, "hostUsername", r->host_username);
     cJSON_AddNumberToObject(init_obj, "durationMinutes", r->duration_minutes);
     cJSON_AddNumberToObject(init_obj, "durationSeconds", r->seconds_remaining);
     cJSON *q_arr = cJSON_CreateArray();
@@ -391,9 +704,17 @@ void room_record_answer(const char *room_code, const char *username, int questio
     pthread_mutex_lock(&room_mutex);
     ExamRoom *r = room_get(room_code);
     if (r) {
+        if (strcmp(r->status, "IN_PROGRESS") != 0) {
+            pthread_mutex_unlock(&room_mutex);
+            return;
+        }
         int p_idx = -1;
         for (int i = 0; i < r->participant_count; i++) {
             if (strcasecmp(r->participants[i].username, username) == 0) {
+                if (r->participants[i].is_submitted) {
+                    pthread_mutex_unlock(&room_mutex);
+                    return;
+                }
                 p_idx = i;
                 break;
             }
@@ -419,21 +740,16 @@ void room_record_answer(const char *room_code, const char *username, int questio
     pthread_mutex_unlock(&room_mutex);
 }
 
-cJSON* room_grade_student(const char *room_code, const char *username, int time_spent, bool is_early) {
-    pthread_mutex_lock(&room_mutex);
-    ExamRoom *r = room_get(room_code);
-    if (!r) {
-        pthread_mutex_unlock(&room_mutex);
-        return NULL;
-    }
+static cJSON* grade_participant_locked(ExamRoom *r, int p_idx, bool is_early, bool notify_others) {
+    if (!r || p_idx < 0 || p_idx >= r->participant_count) return NULL;
+    const char *username = r->participants[p_idx].username;
+    r->participants[p_idx].is_submitted = true;
 
-    // Mark submitted
-    for (int i = 0; i < r->participant_count; i++) {
-        if (strcasecmp(r->participants[i].username, username) == 0) {
-            r->participants[i].is_submitted = true;
-            break;
-        }
-    }
+    // Authoritative server-side elapsed time calculation
+    int total_duration_sec = r->duration_minutes * 60;
+    int actual_time_spent = total_duration_sec - r->seconds_remaining;
+    if (actual_time_spent < 0) actual_time_spent = 0;
+    if (actual_time_spent > total_duration_sec) actual_time_spent = total_duration_sec;
 
     // Find saved answers
     ParticipantAnswers *pa = NULL;
@@ -478,7 +794,7 @@ cJSON* room_grade_student(const char *room_code, const char *username, int time_
 
     // Save exam record
     db_save_exam_record(username, "MULTIPLAYER", r->room_name, r->room_code, r->topic, r->difficulty,
-                        score, correct_count, total_q, time_spent);
+                        score, correct_count, total_q, actual_time_spent);
 
     // Build ExamResultDTO JSON
     cJSON *res = cJSON_CreateObject();
@@ -488,19 +804,114 @@ cJSON* room_grade_student(const char *room_code, const char *username, int time_
     cJSON_AddNumberToObject(res, "score", score);
     cJSON_AddNumberToObject(res, "correctCount", correct_count);
     cJSON_AddNumberToObject(res, "totalQuestions", total_q);
-    cJSON_AddNumberToObject(res, "timeSpentSeconds", time_spent);
+    cJSON_AddNumberToObject(res, "timeSpentSeconds", actual_time_spent);
     cJSON_AddBoolToObject(res, "earlySubmission", is_early);
     cJSON_AddItemToObject(res, "reviews", review_arr);
 
-    // Notify other participants of submission
-    char notice[128];
-    snprintf(notice, sizeof(notice), "{\"username\":\"%s\"}", username);
-    for (int i = 0; i < r->participant_count; i++) {
-        if (r->participants[i].socket_fd > 0 && strcasecmp(r->participants[i].username, username) != 0) {
-            send_packet(r->participants[i].socket_fd, OP_EVENT_PARTICIPANT_SUBMITTED, STATUS_OK, notice);
+    if (notify_others) {
+        char notice[128];
+        snprintf(notice, sizeof(notice), "{\"username\":\"%s\"}", username);
+        for (int i = 0; i < r->participant_count; i++) {
+            if (r->participants[i].socket_fd > 0 && strcasecmp(r->participants[i].username, username) != 0) {
+                send_packet(r->participants[i].socket_fd, OP_EVENT_PARTICIPANT_SUBMITTED, STATUS_OK, notice);
+            }
         }
     }
 
+    // Auto-finish room when all participants have submitted
+    bool all_submitted = true;
+    for (int i = 0; i < r->participant_count; i++) {
+        if (!r->participants[i].is_submitted) {
+            all_submitted = false;
+            break;
+        }
+    }
+    if (all_submitted && strcmp(r->status, "IN_PROGRESS") == 0) {
+        strcpy(r->status, "FINISHED");
+        r->is_timer_running = false;
+        printf("[ROOM] All participants submitted in room %s. Room marked FINISHED.\n", r->room_code);
+    }
+
+    return res;
+}
+
+bool room_host_end_exam(const char *room_code, const char *host_username, char **out_error) {
+    pthread_mutex_lock(&room_mutex);
+    ExamRoom *r = room_get(room_code);
+    if (!r) {
+        pthread_mutex_unlock(&room_mutex);
+        if (out_error) *out_error = strdup("Room not found!");
+        return false;
+    }
+    if (strcasecmp(r->host_username, host_username) != 0) {
+        pthread_mutex_unlock(&room_mutex);
+        if (out_error) *out_error = strdup("Only host can end the exam!");
+        return false;
+    }
+    if (strcmp(r->status, "IN_PROGRESS") != 0) {
+        pthread_mutex_unlock(&room_mutex);
+        if (out_error) *out_error = strdup("Exam is not currently in progress!");
+        return false;
+    }
+
+    strcpy(r->status, "FINISHED");
+    r->is_timer_running = false;
+
+    for (int i = 0; i < r->participant_count; i++) {
+        if (r->participants[i].socket_fd > 0 && r->participants[i].is_connected) {
+            if (!r->participants[i].is_submitted) {
+                send_packet(r->participants[i].socket_fd, OP_EVENT_EXAM_ENDED, STATUS_OK,
+                            "{\"message\":\"Host ended the exam!\",\"endedByHost\":true}");
+            }
+        } else if (!r->participants[i].is_submitted) {
+            cJSON *auto_res = grade_participant_locked(r, i, false, false);
+            if (auto_res) cJSON_Delete(auto_res);
+        }
+    }
+
+    pthread_mutex_unlock(&room_mutex);
+    return true;
+}
+
+cJSON* room_grade_student(const char *room_code, const char *username, int time_spent, bool is_early, uint16_t *out_status) {
+    (void)time_spent;
+    if (out_status) *out_status = STATUS_SERVER_ERROR;
+
+    pthread_mutex_lock(&room_mutex);
+    ExamRoom *r = room_get(room_code);
+    if (!r) {
+        pthread_mutex_unlock(&room_mutex);
+        if (out_status) *out_status = STATUS_NOT_FOUND;
+        return NULL;
+    }
+
+    if (strcmp(r->status, "NOT_STARTED") == 0) {
+        pthread_mutex_unlock(&room_mutex);
+        if (out_status) *out_status = STATUS_BAD_REQUEST;
+        return NULL;
+    }
+
+    // Check participant and prevent double-submission
+    int p_idx = -1;
+    for (int i = 0; i < r->participant_count; i++) {
+        if (strcasecmp(r->participants[i].username, username) == 0) {
+            p_idx = i;
+            break;
+        }
+    }
+    if (p_idx < 0) {
+        pthread_mutex_unlock(&room_mutex);
+        if (out_status) *out_status = STATUS_FORBIDDEN;
+        return NULL;
+    }
+    if (r->participants[p_idx].is_submitted) {
+        pthread_mutex_unlock(&room_mutex);
+        if (out_status) *out_status = STATUS_EXAM_ALREADY_SUBMITTED;
+        return NULL;
+    }
+
+    cJSON *res = grade_participant_locked(r, p_idx, is_early, true);
+    if (out_status) *out_status = res ? STATUS_OK : STATUS_SERVER_ERROR;
     pthread_mutex_unlock(&room_mutex);
     return res;
 }

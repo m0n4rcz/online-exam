@@ -38,6 +38,8 @@ void db_close(void);
 bool db_authenticate_user(const char *username, const char *password, UserProfile *out_user);
 bool db_register_user(const char *username, const char *password, const char *display_name, const char *email, char **out_error);
 bool db_get_user_profile(const char *username, UserProfile *out_user);
+bool db_update_user_profile(const char *username, const char *display_name, const char *email,
+                            const char *current_password, const char *new_password, char **out_error);
 
 // Questions
 int db_get_questions(const char *category, const char *difficulty, int count, Question **out_questions);
@@ -51,10 +53,12 @@ bool db_save_exam_record(const char *username, const char *test_type, const char
 cJSON* db_get_user_history(const char *username);
 cJSON* db_get_user_stats(const char *username);
 cJSON* db_get_leaderboard(const char *topic);
+cJSON* db_get_room_results(const char *room_code, long long min_taken_at);
 
 // Activity Logs
 void db_log_activity(const char *username, const char *action, const char *details, const char *ip_address);
 cJSON* db_get_activity_logs(int limit);
+cJSON* db_get_user_activity_logs(const char *username, int limit);
 
 // Admin Question CRUD
 cJSON* db_get_all_questions_json(void);

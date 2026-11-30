@@ -1,10 +1,10 @@
 @echo off
 title HUST Online Exam Server (C / TCP Socket)
 echo ===================================================
-echo   STARTING HUST ONLINE EXAM C TCP SOCKET SERVER
+echo   STARTING HUST ONLINE EXAM SERVER
 echo ===================================================
 
-cd server_c
+cd /d "%~dp0server_c"
 
 if not exist "server.exe" (
     echo Compiling C source files with GCC...

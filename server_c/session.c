@@ -2,13 +2,23 @@
 #include <string.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+
+typedef struct {
+    char username[64];
+    char token[64];
+    time_t issued_at;
+    bool active;
+} AuthTokenEntry;
 
 static ClientSession sessions[MAX_SESSIONS];
+static AuthTokenEntry auth_tokens[MAX_SESSIONS];
 static pthread_mutex_t session_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 void session_manager_init(void) {
     pthread_mutex_lock(&session_mutex);
     memset(sessions, 0, sizeof(sessions));
+    memset(auth_tokens, 0, sizeof(auth_tokens));
     for (int i = 0; i < MAX_SESSIONS; i++) {
         sessions[i].socket_fd = -1;
     }
@@ -99,6 +109,68 @@ void session_set_room(int socket_fd, const char *room_code) {
             } else {
                 sessions[i].current_room_code[0] = '\0';
             }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&session_mutex);
+}
+
+void session_create_token(const char *username, char *out_token, size_t max_len) {
+    if (!username || !out_token || max_len < 33) return;
+    static const char hex[] = "0123456789abcdef";
+    char tok[33];
+    for (int i = 0; i < 32; i++) {
+        tok[i] = hex[rand() % 16];
+    }
+    tok[32] = '\0';
+
+    pthread_mutex_lock(&session_mutex);
+    int free_idx = -1;
+    int match_idx = -1;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (auth_tokens[i].active && strcasecmp(auth_tokens[i].username, username) == 0) {
+            match_idx = i;
+            break;
+        }
+        if (!auth_tokens[i].active && free_idx == -1) {
+            free_idx = i;
+        }
+    }
+    int slot = (match_idx >= 0) ? match_idx : (free_idx >= 0 ? free_idx : 0);
+    memset(&auth_tokens[slot], 0, sizeof(AuthTokenEntry));
+    strncpy(auth_tokens[slot].username, username, sizeof(auth_tokens[slot].username) - 1);
+    strncpy(auth_tokens[slot].token, tok, sizeof(auth_tokens[slot].token) - 1);
+    auth_tokens[slot].issued_at = time(NULL);
+    auth_tokens[slot].active = true;
+    pthread_mutex_unlock(&session_mutex);
+
+    strncpy(out_token, tok, max_len - 1);
+    out_token[max_len - 1] = '\0';
+}
+
+bool session_verify_token(const char *username, const char *token) {
+    if (!username || !token || strlen(token) == 0) return false;
+    pthread_mutex_lock(&session_mutex);
+    bool valid = false;
+    time_t now = time(NULL);
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (auth_tokens[i].active && strcasecmp(auth_tokens[i].username, username) == 0) {
+            if (strcmp(auth_tokens[i].token, token) == 0 && (now - auth_tokens[i].issued_at) < 86400) {
+                valid = true;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&session_mutex);
+    return valid;
+}
+
+void session_revoke_token(const char *username) {
+    if (!username) return;
+    pthread_mutex_lock(&session_mutex);
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (auth_tokens[i].active && strcasecmp(auth_tokens[i].username, username) == 0) {
+            memset(&auth_tokens[i], 0, sizeof(AuthTokenEntry));
             break;
         }
     }

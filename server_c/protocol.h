@@ -94,6 +94,7 @@ typedef struct {
 #define OP_EXAM_RESULT_RES    0x3007
 #define OP_EVENT_EXAM_TICK    0x3010
 #define OP_EVENT_PARTICIPANT_SUBMITTED 0x3011
+#define OP_CHEAT_ALERT        0x3012
 
 // 0x4000: Practice Mode (Solo)
 #define OP_PRACTICE_REQ       0x4001

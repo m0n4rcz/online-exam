@@ -21,6 +21,7 @@ typedef struct {
     bool is_host;
     bool is_ready;
     bool is_submitted;
+    bool is_connected;
     int socket_fd;
 } Participant;
 
@@ -71,15 +72,20 @@ ExamRoom* room_create(const char *name, int duration_min, int q_count,
 
 ExamRoom* room_get(const char *room_code);
 cJSON* room_get_list_json(void);
+cJSON* room_get_participants_json(const char *room_code);
+cJSON* room_get_completed_result_json(const char *room_code);
 
 bool room_add_participant(const char *room_code, const char *username, const char *display_name, int socket_fd, const char *password, char **out_error);
 bool room_remove_participant(const char *room_code, const char *username);
+void room_handle_disconnect(const char *room_code, const char *username);
+bool room_find_active_for_user(const char *username, char *out_room_code, size_t max_len);
+cJSON* room_reconnect_participant(const char *room_code, const char *username, int new_socket_fd, char *out_room_code, size_t max_len);
 bool room_toggle_ready(const char *room_code, const char *username);
 bool room_start_exam(const char *room_code, const char *host_username, char **out_error);
-bool room_end_exam(const char *room_code);
+bool room_host_end_exam(const char *room_code, const char *host_username, char **out_error);
 
 void room_record_answer(const char *room_code, const char *username, int question_id, const char *answer);
-cJSON* room_grade_student(const char *room_code, const char *username, int time_spent, bool is_early);
+cJSON* room_grade_student(const char *room_code, const char *username, int time_spent, bool is_early, uint16_t *out_status);
 
 void room_broadcast(const char *room_code, uint16_t opcode, uint16_t status, const char *json);
 void room_broadcast_except(const char *room_code, int except_fd, uint16_t opcode, uint16_t status, const char *json);

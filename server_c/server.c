@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <time.h>
 #include <pthread.h>
 
 #ifdef _WIN32
@@ -49,6 +50,7 @@ static void* client_handler_thread(void *arg) {
     ClientThreadArgs *args = (ClientThreadArgs *)arg;
     int client_fd = args->client_fd;
     char client_ip[64];
+    memset(client_ip, 0, sizeof(client_ip));
     strncpy(client_ip, args->client_ip, sizeof(client_ip) - 1);
     free(args);
 
@@ -74,9 +76,9 @@ static void* client_handler_thread(void *arg) {
 
     printf("[DISCONNECT] Client disconnected: %s (Socket FD: %d)\n", client_ip, client_fd);
 
-    // Clean up room if in room
+    // Preserve in-progress exam seat on unexpected disconnect; remove if waiting
     if (strlen(session->current_room_code) > 0 && session->is_authenticated) {
-        room_remove_participant(session->current_room_code, session->user.username);
+        room_handle_disconnect(session->current_room_code, session->user.username);
     }
 
     session_remove(client_fd);
@@ -85,17 +87,7 @@ static void* client_handler_thread(void *arg) {
 }
 
 static void print_banner(int port) {
-    printf("=================================================================\n");
-    printf("    HUST ONLINE EXAMINATION SYSTEM - C TCP SOCKET SERVER        \n");
-    printf("  School of Information and Communication Technology (SoICT)    \n");
-    printf("            Hanoi University of Science and Technology          \n");
-    printf("=================================================================\n");
-    printf("[*] Platform: Pure C Sockets (POSIX/BSD API)\n");
-    printf("[*] Protocol: 12-Byte Binary Header + UTF-8 JSON Payload\n");
-    printf("[*] Database: Embedded SQLite 3 (WAL Mode)\n");
-    printf("[*] Listening on: 0.0.0.0:%d\n", port);
-    printf("[*] Server started successfully! Ready for incoming client connections...\n");
-    printf("=================================================================\n\n");
+    printf("[SERVER] Listening on 0.0.0.0:%d\n\n", port);
 }
 
 int main(int argc, char *argv[]) {
@@ -117,6 +109,7 @@ int main(int argc, char *argv[]) {
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
+    srand((unsigned int)time(NULL));
 
     // 1. Initialize DB, Sessions, Rooms
     if (!db_init(db_path)) {
@@ -186,7 +179,7 @@ int main(int argc, char *argv[]) {
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
 #endif
 
-        ClientThreadArgs *args = (ClientThreadArgs *)malloc(sizeof(ClientThreadArgs));
+        ClientThreadArgs *args = (ClientThreadArgs *)calloc(1, sizeof(ClientThreadArgs));
         args->client_fd = client_fd;
         strncpy(args->client_ip, inet_ntoa(client_addr.sin_addr), sizeof(args->client_ip) - 1);
 

@@ -1,0 +1,186 @@
+"""
+Network Protocol definitions, OpCodes, Status codes, and packet serializer/deserializer
+for the HUST Online Examination System C Socket Server.
+"""
+
+import struct
+import json
+from typing import Tuple, Optional, Any, Dict
+
+# Protocol Constants
+MAGIC_NUMBER = 0x4558414D  # "EXAM" in ASCII
+HEADER_SIZE = 12
+MAX_PAYLOAD_SIZE = 1024 * 1024  # 1 MB safety limit
+
+# Status Codes
+STATUS_OK = 0
+STATUS_BAD_REQUEST = 400
+STATUS_UNAUTHORIZED = 401
+STATUS_FORBIDDEN = 403
+STATUS_NOT_FOUND = 404
+STATUS_CONFLICT = 409
+STATUS_ROOM_FULL = 410
+STATUS_ROOM_ALREADY_STARTED = 411
+STATUS_ROOM_FINISHED = 412
+STATUS_NOT_HOST = 413
+STATUS_ALREADY_IN_ROOM = 414
+STATUS_EXAM_ALREADY_SUBMITTED = 415
+STATUS_EXAM_TIME_EXPIRED = 416
+STATUS_SERVER_ERROR = 500
+
+# OpCodes
+# 0x1000: Authentication & User Management
+OP_LOGIN_REQ = 0x1001
+OP_LOGIN_RES = 0x1002
+OP_REGISTER_REQ = 0x1003
+OP_REGISTER_RES = 0x1004
+OP_LOGOUT_REQ = 0x1005
+OP_LOGOUT_RES = 0x1006
+OP_UPDATE_PROFILE_REQ = 0x1007
+OP_UPDATE_PROFILE_RES = 0x1008
+OP_SESSION_CHECK_REQ = 0x1009
+OP_SESSION_CHECK_RES = 0x100A
+
+# 0x2000: Room & Lobby Coordination
+OP_CREATE_ROOM_REQ = 0x2001
+OP_CREATE_ROOM_RES = 0x2002
+OP_JOIN_ROOM_REQ = 0x2003
+OP_JOIN_ROOM_RES = 0x2004
+OP_TOGGLE_READY_REQ = 0x2005
+OP_TOGGLE_READY_RES = 0x2006
+OP_START_ROOM_REQ = 0x2007
+OP_START_ROOM_RES = 0x2008
+OP_LEAVE_ROOM_REQ = 0x2009
+OP_LEAVE_ROOM_RES = 0x200A
+OP_HOST_END_EXAM_REQ = 0x200B
+OP_HOST_END_EXAM_RES = 0x200C
+
+OP_EVENT_ROOM_UPDATE = 0x2010
+OP_EVENT_ROOM_START = 0x2011
+OP_ROOM_CHAT_REQ = 0x2012
+OP_EVENT_ROOM_CHAT = 0x2013
+
+OP_ROOM_LIST_REQ = 0x2020
+OP_ROOM_LIST_RES = 0x2021
+OP_COMPLETED_ROOM_RESULT_REQ = 0x2030
+OP_COMPLETED_ROOM_RESULT_RES = 0x2031
+
+# 0x3000: Multiplayer Exam Engine
+OP_EXAM_INIT_DATA = 0x3001
+OP_SUBMIT_ANSWER_REQ = 0x3002
+OP_SUBMIT_ANSWER_RES = 0x3003
+OP_SUBMIT_EXAM_REQ = 0x3004
+OP_SUBMIT_EXAM_RES = 0x3005
+OP_EVENT_EXAM_ENDED = 0x3006
+OP_EXAM_RESULT_RES = 0x3007
+OP_EVENT_EXAM_TICK = 0x3010
+OP_EVENT_PARTICIPANT_SUBMITTED = 0x3011
+OP_CHEAT_ALERT = 0x3012
+
+# 0x4000: Practice Mode (Solo)
+OP_PRACTICE_REQ = 0x4001
+OP_PRACTICE_RES = 0x4002
+OP_PRACTICE_SUBMIT_REQ = 0x4003
+OP_PRACTICE_RESULT_RES = 0x4004
+
+# 0x5000: Activity Logging & Question Bank Management
+OP_GET_LOGS_REQ = 0x5001
+OP_GET_LOGS_RES = 0x5002
+
+# 0x6000: History, Graphical Statistics & Leaderboard
+OP_USER_HISTORY_REQ = 0x6001
+OP_USER_HISTORY_RES = 0x6002
+OP_USER_STATS_REQ = 0x6003
+OP_USER_STATS_RES = 0x6004
+OP_LEADERBOARD_REQ = 0x6005
+OP_LEADERBOARD_RES = 0x6006
+
+# 0x9000: System & Keep-Alive
+OP_PING = 0x9001
+OP_PONG = 0x9002
+OP_RECONNECT_REQ = 0x9003
+OP_RECONNECT_RES = 0x9004
+
+OPCODE_NAMES = {
+    OP_LOGIN_REQ: "OP_LOGIN_REQ",
+    OP_LOGIN_RES: "OP_LOGIN_RES",
+    OP_REGISTER_REQ: "OP_REGISTER_REQ",
+    OP_REGISTER_RES: "OP_REGISTER_RES",
+    OP_LOGOUT_REQ: "OP_LOGOUT_REQ",
+    OP_LOGOUT_RES: "OP_LOGOUT_RES",
+    OP_UPDATE_PROFILE_REQ: "OP_UPDATE_PROFILE_REQ",
+    OP_UPDATE_PROFILE_RES: "OP_UPDATE_PROFILE_RES",
+    OP_SESSION_CHECK_REQ: "OP_SESSION_CHECK_REQ",
+    OP_SESSION_CHECK_RES: "OP_SESSION_CHECK_RES",
+    OP_CREATE_ROOM_REQ: "OP_CREATE_ROOM_REQ",
+    OP_CREATE_ROOM_RES: "OP_CREATE_ROOM_RES",
+    OP_JOIN_ROOM_REQ: "OP_JOIN_ROOM_REQ",
+    OP_JOIN_ROOM_RES: "OP_JOIN_ROOM_RES",
+    OP_TOGGLE_READY_REQ: "OP_TOGGLE_READY_REQ",
+    OP_TOGGLE_READY_RES: "OP_TOGGLE_READY_RES",
+    OP_START_ROOM_REQ: "OP_START_ROOM_REQ",
+    OP_START_ROOM_RES: "OP_START_ROOM_RES",
+    OP_LEAVE_ROOM_REQ: "OP_LEAVE_ROOM_REQ",
+    OP_LEAVE_ROOM_RES: "OP_LEAVE_ROOM_RES",
+    OP_EVENT_ROOM_UPDATE: "OP_EVENT_ROOM_UPDATE",
+    OP_EVENT_ROOM_START: "OP_EVENT_ROOM_START",
+    OP_ROOM_CHAT_REQ: "OP_ROOM_CHAT_REQ",
+    OP_EVENT_ROOM_CHAT: "OP_EVENT_ROOM_CHAT",
+    OP_ROOM_LIST_REQ: "OP_ROOM_LIST_REQ",
+    OP_ROOM_LIST_RES: "OP_ROOM_LIST_RES",
+    OP_EXAM_INIT_DATA: "OP_EXAM_INIT_DATA",
+    OP_SUBMIT_ANSWER_REQ: "OP_SUBMIT_ANSWER_REQ",
+    OP_SUBMIT_ANSWER_RES: "OP_SUBMIT_ANSWER_RES",
+    OP_SUBMIT_EXAM_REQ: "OP_SUBMIT_EXAM_REQ",
+    OP_SUBMIT_EXAM_RES: "OP_SUBMIT_EXAM_RES",
+    OP_EVENT_EXAM_ENDED: "OP_EVENT_EXAM_ENDED",
+    OP_EXAM_RESULT_RES: "OP_EXAM_RESULT_RES",
+    OP_EVENT_EXAM_TICK: "OP_EVENT_EXAM_TICK",
+    OP_EVENT_PARTICIPANT_SUBMITTED: "OP_EVENT_PARTICIPANT_SUBMITTED",
+    OP_PRACTICE_REQ: "OP_PRACTICE_REQ",
+    OP_PRACTICE_RES: "OP_PRACTICE_RES",
+    OP_PRACTICE_SUBMIT_REQ: "OP_PRACTICE_SUBMIT_REQ",
+    OP_PRACTICE_RESULT_RES: "OP_PRACTICE_RESULT_RES",
+    OP_GET_LOGS_REQ: "OP_GET_LOGS_REQ",
+    OP_GET_LOGS_RES: "OP_GET_LOGS_RES",
+    OP_USER_HISTORY_REQ: "OP_USER_HISTORY_REQ",
+    OP_USER_HISTORY_RES: "OP_USER_HISTORY_RES",
+    OP_USER_STATS_REQ: "OP_USER_STATS_REQ",
+    OP_USER_STATS_RES: "OP_USER_STATS_RES",
+    OP_LEADERBOARD_REQ: "OP_LEADERBOARD_REQ",
+    OP_LEADERBOARD_RES: "OP_LEADERBOARD_RES",
+    OP_PING: "OP_PING",
+    OP_PONG: "OP_PONG",
+    OP_RECONNECT_REQ: "OP_RECONNECT_REQ",
+    OP_RECONNECT_RES: "OP_RECONNECT_RES",
+}
+
+def opcode_name(opcode: int) -> str:
+    return OPCODE_NAMES.get(opcode, f"OP_UNKNOWN(0x{opcode:04X})")
+
+def pack_packet(opcode: int, payload: Any = None, status: int = STATUS_OK) -> bytes:
+    """
+    Encodes an opcode, status, and payload into a 12-byte header + JSON body.
+    """
+    if payload is None:
+        payload_bytes = b""
+    elif isinstance(payload, str):
+        payload_bytes = payload.encode('utf-8')
+    elif isinstance(payload, (dict, list)):
+        payload_bytes = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    elif isinstance(payload, bytes):
+        payload_bytes = payload
+    else:
+        payload_bytes = str(payload).encode('utf-8')
+
+    header = struct.pack('>IHHI', MAGIC_NUMBER, opcode, status, len(payload_bytes))
+    return header + payload_bytes
+
+def unpack_header(header_bytes: bytes) -> Tuple[int, int, int, int]:
+    """
+    Unpacks 12 bytes into (magic, opcode, status, length).
+    """
+    if len(header_bytes) != HEADER_SIZE:
+        raise ValueError(f"Header must be {HEADER_SIZE} bytes, got {len(header_bytes)}")
+    magic, opcode, status, length = struct.unpack('>IHHI', header_bytes)
+    return magic, opcode, status, length

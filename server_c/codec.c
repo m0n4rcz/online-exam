@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+
+static pthread_mutex_t send_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #ifdef _WIN32
     #include <winsock2.h>
@@ -54,17 +57,21 @@ bool send_packet(int socket_fd, uint16_t opcode, uint16_t status, const char *js
     header.status = htons(status);
     header.length = htonl(payload_len);
 
+    pthread_mutex_lock(&send_mutex);
     // Send 12-byte header
     if (!send_all(socket_fd, &header, sizeof(header))) {
+        pthread_mutex_unlock(&send_mutex);
         return false;
     }
 
     // Send payload if any
     if (payload_len > 0) {
         if (!send_all(socket_fd, json_payload, payload_len)) {
+            pthread_mutex_unlock(&send_mutex);
             return false;
         }
     }
+    pthread_mutex_unlock(&send_mutex);
 
     return true;
 }
@@ -134,6 +141,8 @@ const char* opcode_to_string(uint16_t opcode) {
         case OP_REGISTER_RES:       return "REGISTER_RES (0x1004)";
         case OP_LOGOUT_REQ:         return "LOGOUT_REQ (0x1005)";
         case OP_LOGOUT_RES:         return "LOGOUT_RES (0x1006)";
+        case OP_UPDATE_PROFILE_REQ: return "UPDATE_PROFILE_REQ (0x1007)";
+        case OP_UPDATE_PROFILE_RES: return "UPDATE_PROFILE_RES (0x1008)";
         case OP_CREATE_ROOM_REQ:    return "CREATE_ROOM_REQ (0x2001)";
         case OP_CREATE_ROOM_RES:    return "CREATE_ROOM_RES (0x2002)";
         case OP_JOIN_ROOM_REQ:      return "JOIN_ROOM_REQ (0x2003)";
@@ -144,12 +153,16 @@ const char* opcode_to_string(uint16_t opcode) {
         case OP_START_ROOM_RES:     return "START_ROOM_RES (0x2008)";
         case OP_LEAVE_ROOM_REQ:     return "LEAVE_ROOM_REQ (0x2009)";
         case OP_LEAVE_ROOM_RES:     return "LEAVE_ROOM_RES (0x200A)";
+        case OP_HOST_END_EXAM_REQ:  return "HOST_END_EXAM_REQ (0x200B)";
+        case OP_HOST_END_EXAM_RES:  return "HOST_END_EXAM_RES (0x200C)";
         case OP_EVENT_ROOM_UPDATE:  return "EVENT_ROOM_UPDATE (0x2010)";
         case OP_EVENT_ROOM_START:   return "EVENT_ROOM_START (0x2011)";
         case OP_ROOM_CHAT_REQ:      return "ROOM_CHAT_REQ (0x2012)";
         case OP_EVENT_ROOM_CHAT:    return "EVENT_ROOM_CHAT (0x2013)";
         case OP_ROOM_LIST_REQ:      return "ROOM_LIST_REQ (0x2020)";
         case OP_ROOM_LIST_RES:      return "ROOM_LIST_RES (0x2021)";
+        case OP_COMPLETED_ROOM_RESULT_REQ: return "COMPLETED_ROOM_RESULT_REQ (0x2030)";
+        case OP_COMPLETED_ROOM_RESULT_RES: return "COMPLETED_ROOM_RESULT_RES (0x2031)";
         case OP_EXAM_INIT_DATA:     return "EXAM_INIT_DATA (0x3001)";
         case OP_SUBMIT_ANSWER_REQ:  return "SUBMIT_ANSWER_REQ (0x3002)";
         case OP_SUBMIT_ANSWER_RES:  return "SUBMIT_ANSWER_RES (0x3003)";
@@ -158,6 +171,8 @@ const char* opcode_to_string(uint16_t opcode) {
         case OP_EVENT_EXAM_ENDED:   return "EVENT_EXAM_ENDED (0x3006)";
         case OP_EXAM_RESULT_RES:    return "EXAM_RESULT_RES (0x3007)";
         case OP_EVENT_EXAM_TICK:    return "EVENT_EXAM_TICK (0x3010)";
+        case OP_EVENT_PARTICIPANT_SUBMITTED: return "EVENT_PARTICIPANT_SUBMITTED (0x3011)";
+        case OP_CHEAT_ALERT:        return "CHEAT_ALERT (0x3012)";
         case OP_PRACTICE_REQ:       return "PRACTICE_REQ (0x4001)";
         case OP_PRACTICE_RES:       return "PRACTICE_RES (0x4002)";
         case OP_PRACTICE_SUBMIT_REQ:return "PRACTICE_SUBMIT_REQ (0x4003)";
@@ -174,6 +189,8 @@ const char* opcode_to_string(uint16_t opcode) {
         case OP_LEADERBOARD_RES:    return "LEADERBOARD_RES (0x6006)";
         case OP_PING:               return "PING (0x9001)";
         case OP_PONG:               return "PONG (0x9002)";
+        case OP_RECONNECT_REQ:      return "RECONNECT_REQ (0x9003)";
+        case OP_RECONNECT_RES:      return "RECONNECT_RES (0x9004)";
         default:                    return "UNKNOWN_OPCODE";
     }
 }

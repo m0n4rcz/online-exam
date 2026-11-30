@@ -104,6 +104,7 @@ $RECYCLE.BIN/
 # Database Files
 # ==========================================
 *.db
+!exam_system.db
 *.db-wal
 *.db-shm
 *.sqlite
@@ -121,10 +122,11 @@ materials/
 generate_pptx.py
 
 # ==========================================
-# Client & Legacy Java Files (Server-side Only Repo)
+# Python artifacts
 # ==========================================
-/client/
-/shared/
-/lib/
-/run-client.bat
-/run-client.ps1
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
