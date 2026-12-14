@@ -8,6 +8,15 @@
 #include <string.h>
 #include <time.h>
 
+static bool is_admin(const ClientSession *session) {
+    return session && session->is_authenticated && strcasecmp(session->user.role, "ADMIN") == 0;
+}
+
+static bool is_teacher_or_admin(const ClientSession *session) {
+    return session && session->is_authenticated &&
+           (strcasecmp(session->user.role, "ADMIN") == 0 || strcasecmp(session->user.role, "TEACHER") == 0);
+}
+
 static void handle_ping(ClientSession *session) {
     send_ok(session->socket_fd, OP_PONG, "{\"message\":\"PONG\"}");
 }
@@ -299,6 +308,7 @@ static void handle_create_room(ClientSession *session, const char *payload) {
     cJSON *diff_item = cJSON_GetObjectItem(json, "difficulty");
     cJSON *max_item = cJSON_GetObjectItem(json, "maxParticipants");
     cJSON *pass_item = cJSON_GetObjectItem(json, "roomPassword");
+    cJSON *scope_item = cJSON_GetObjectItem(json, "questionScope");
 
     const char *name = (name_item && name_item->valuestring) ? name_item->valuestring : "Exam Room";
     int dur = (dur_item && dur_item->valueint > 0) ? dur_item->valueint : 10;
@@ -307,9 +317,10 @@ static void handle_create_room(ClientSession *session, const char *payload) {
     const char *diff = (diff_item && diff_item->valuestring) ? diff_item->valuestring : "ALL";
     int max_p = (max_item && max_item->valueint > 0) ? max_item->valueint : 30;
     const char *pass = (pass_item && pass_item->valuestring && strlen(pass_item->valuestring) > 0) ? pass_item->valuestring : NULL;
+    const char *scope = (scope_item && scope_item->valuestring && strcasecmp(scope_item->valuestring, "MINE") == 0) ? "MINE" : "ALL";
 
-    ExamRoom *r = room_create(name, dur, q_cnt, topic, diff, max_p, pass,
-                              session->user.username, session->user.display_name, session->socket_fd);
+    ExamRoom *r = room_create(name, dur, q_cnt, topic, diff, scope, max_p, pass,
+                              session->user.username, session->user.display_name, session->user.role, session->socket_fd);
 
     if (r) {
         session_set_room(session->socket_fd, r->room_code);
@@ -331,6 +342,7 @@ static void handle_create_room(ClientSession *session, const char *payload) {
         cJSON_AddNumberToObject(info, "durationMinutes", r->duration_minutes);
         cJSON_AddStringToObject(info, "topic", r->topic);
         cJSON_AddStringToObject(info, "difficulty", r->difficulty);
+        cJSON_AddStringToObject(info, "questionScope", r->question_scope);
         cJSON_AddBoolToObject(info, "hasPassword", strlen(r->room_password) > 0);
         cJSON_AddItemToObject(res, "roomInfo", info);
 
@@ -381,7 +393,7 @@ static void handle_join_room(ClientSession *session, const char *payload) {
     const char *pass = (pass_item && pass_item->valuestring) ? pass_item->valuestring : NULL;
 
     char *err = NULL;
-    if (room_add_participant(code, session->user.username, session->user.display_name, session->socket_fd, pass, &err)) {
+    if (room_add_participant(code, session->user.username, session->user.display_name, session->user.role, session->socket_fd, pass, &err)) {
         session_set_room(session->socket_fd, code);
 
         cJSON *res = cJSON_CreateObject();
@@ -439,16 +451,38 @@ static void handle_leave_room(ClientSession *session) {
     }
 }
 
-static void handle_host_end_exam(ClientSession *session) {
-    if (strlen(session->current_room_code) == 0) {
-        send_error(session->socket_fd, OP_HOST_END_EXAM_RES, STATUS_BAD_REQUEST, "Not currently in a room");
+static void handle_host_end_exam(ClientSession *session, const char *payload) {
+    if (!session->is_authenticated) {
+        send_error(session->socket_fd, OP_HOST_END_EXAM_RES, STATUS_UNAUTHORIZED, "Login required");
         return;
     }
+
+    char target_room[16] = "";
+    if (payload && strlen(payload) > 0) {
+        cJSON *json = cJSON_Parse(payload);
+        if (json) {
+            cJSON *rc = cJSON_GetObjectItem(json, "roomCode");
+            if (rc && rc->valuestring && strlen(rc->valuestring) > 0) {
+                snprintf(target_room, sizeof(target_room), "%s", rc->valuestring);
+            }
+            cJSON_Delete(json);
+        }
+    }
+    if (strlen(target_room) == 0 && strlen(session->current_room_code) > 0) {
+        snprintf(target_room, sizeof(target_room), "%s", session->current_room_code);
+    }
+    if (strlen(target_room) == 0) {
+        send_error(session->socket_fd, OP_HOST_END_EXAM_RES, STATUS_BAD_REQUEST, "Missing roomCode or not currently in a room");
+        return;
+    }
+
+    bool adm = is_admin(session);
     char *err = NULL;
-    if (room_host_end_exam(session->current_room_code, session->user.username, &err)) {
-        send_ok(session->socket_fd, OP_HOST_END_EXAM_RES, "{\"success\":true,\"message\":\"Exam ended by host\"}");
-        db_log_activity(session->user.username, "HOST_END_EXAM", session->current_room_code, session->client_ip);
-        printf("[ROOM] Host %s ended exam in room %s\n", session->user.username, session->current_room_code);
+    if (room_host_end_exam(target_room, session->user.username, adm, &err)) {
+        send_ok(session->socket_fd, OP_HOST_END_EXAM_RES, "{\"success\":true,\"message\":\"Exam ended\"}");
+        const char *act = (adm && strcasecmp(target_room, session->current_room_code) != 0) ? "ADMIN_END_EXAM" : "HOST_END_EXAM";
+        db_log_activity(session->user.username, act, target_room, session->client_ip);
+        printf("[ROOM] %s %s ended exam in room %s\n", adm ? "Admin" : "Host", session->user.username, target_room);
     } else {
         send_error(session->socket_fd, OP_HOST_END_EXAM_RES, STATUS_NOT_HOST, err ? err : "Cannot end exam");
         if (err) free(err);
@@ -456,6 +490,10 @@ static void handle_host_end_exam(ClientSession *session) {
 }
 
 static void handle_submit_answer(ClientSession *session, const char *payload) {
+    if (!session->is_authenticated) {
+        send_error(session->socket_fd, OP_SUBMIT_ANSWER_RES, STATUS_UNAUTHORIZED, "Login required");
+        return;
+    }
     cJSON *json = cJSON_Parse(payload);
     if (json) {
         cJSON *q_item = cJSON_GetObjectItem(json, "questionId");
@@ -501,45 +539,54 @@ static void handle_submit_exam(ClientSession *session, const char *payload) {
 }
 
 static void handle_cheat_alert(ClientSession *session, const char *payload) {
-    if (!session->is_authenticated) return;
+    if (!session->is_authenticated || strlen(session->current_room_code) == 0) return;
     cJSON *json = cJSON_Parse(payload);
     const char *reason = "WINDOW_FOCUS_LOST";
-    int count = 1;
     if (json) {
         cJSON *r_item = cJSON_GetObjectItem(json, "reason");
-        cJSON *c_item = cJSON_GetObjectItem(json, "warningCount");
-        if (r_item && r_item->valuestring) reason = r_item->valuestring;
-        if (c_item) count = c_item->valueint;
+        if (r_item && r_item->valuestring && strlen(r_item->valuestring) > 0) {
+            reason = r_item->valuestring;
+        }
     }
-    char details[256];
-    snprintf(details, sizeof(details), "Room %s: %s (warning #%d)",
-             strlen(session->current_room_code) > 0 ? session->current_room_code : "NONE",
-             reason, count);
-    db_log_activity(session->user.username, "CHEAT_ALERT", details, session->client_ip);
-    printf("[ANTI-CHEAT] %s - %s\n", session->user.username, details);
+    int auth_count = 0;
+    bool auto_submitted = false;
+    if (room_record_cheat_alert(session->current_room_code, session->user.username, reason, &auth_count, &auto_submitted)) {
+        char details[256];
+        snprintf(details, sizeof(details), "Room %s: %s (warning #%d/%d%s)",
+                 session->current_room_code, reason, auth_count, MAX_CHEAT_WARNINGS,
+                 auto_submitted ? ", AUTO_SUBMITTED" : "");
+        db_log_activity(session->user.username, "CHEAT_ALERT", details, session->client_ip);
+        printf("[ANTI-CHEAT] %s - %s\n", session->user.username, details);
+    }
     if (json) cJSON_Delete(json);
 }
 
 static void handle_room_chat(ClientSession *session, const char *payload) {
-    if (strlen(session->current_room_code) > 0) {
-        cJSON *json = cJSON_Parse(payload);
-        if (json) {
-            cJSON *msg_item = cJSON_GetObjectItem(json, "message");
-            if (msg_item && msg_item->valuestring) {
-                cJSON *bcast = cJSON_CreateObject();
-                cJSON_AddStringToObject(bcast, "roomCode", session->current_room_code);
-                cJSON_AddStringToObject(bcast, "senderUsername", session->user.username);
-                cJSON_AddStringToObject(bcast, "senderDisplayName", session->user.display_name);
-                cJSON_AddStringToObject(bcast, "message", msg_item->valuestring);
-                cJSON_AddNumberToObject(bcast, "timestamp", (double)time(NULL) * 1000);
+    if (!session->is_authenticated || strlen(session->current_room_code) == 0) {
+        send_error(session->socket_fd, OP_EVENT_ROOM_CHAT, STATUS_BAD_REQUEST, "Not currently in a room");
+        return;
+    }
+    if (!room_is_not_started(session->current_room_code)) {
+        send_error(session->socket_fd, OP_EVENT_ROOM_CHAT, STATUS_FORBIDDEN, "Room chat is disabled during an active exam!");
+        return;
+    }
+    cJSON *json = cJSON_Parse(payload);
+    if (json) {
+        cJSON *msg_item = cJSON_GetObjectItem(json, "message");
+        if (msg_item && msg_item->valuestring) {
+            cJSON *bcast = cJSON_CreateObject();
+            cJSON_AddStringToObject(bcast, "roomCode", session->current_room_code);
+            cJSON_AddStringToObject(bcast, "senderUsername", session->user.username);
+            cJSON_AddStringToObject(bcast, "senderDisplayName", session->user.display_name);
+            cJSON_AddStringToObject(bcast, "message", msg_item->valuestring);
+            cJSON_AddNumberToObject(bcast, "timestamp", (double)time(NULL) * 1000);
 
-                char *bcast_str = cJSON_PrintUnformatted(bcast);
-                room_broadcast(session->current_room_code, OP_EVENT_ROOM_CHAT, STATUS_OK, bcast_str);
-                free(bcast_str);
-                cJSON_Delete(bcast);
-            }
-            cJSON_Delete(json);
+            char *bcast_str = cJSON_PrintUnformatted(bcast);
+            room_broadcast(session->current_room_code, OP_EVENT_ROOM_CHAT, STATUS_OK, bcast_str);
+            free(bcast_str);
+            cJSON_Delete(bcast);
         }
+        cJSON_Delete(json);
     }
 }
 
@@ -588,12 +635,313 @@ static void handle_get_logs(ClientSession *session) {
         send_error(session->socket_fd, OP_GET_LOGS_RES, STATUS_UNAUTHORIZED, "Login required");
         return;
     }
-    bool is_staff = (strcasecmp(session->user.role, "ADMIN") == 0 || strcasecmp(session->user.role, "TEACHER") == 0);
-    cJSON *logs = is_staff ? db_get_activity_logs(50) : db_get_user_activity_logs(session->user.username, 50);
+    cJSON *logs = NULL;
+    if (is_admin(session)) {
+        logs = db_get_activity_logs(200);
+    } else if (strcasecmp(session->user.role, "TEACHER") == 0) {
+        logs = db_get_teacher_activity_logs(session->user.username, 100);
+    } else {
+        logs = db_get_user_activity_logs(session->user.username, 50);
+    }
     char *res_str = cJSON_PrintUnformatted(logs);
     send_ok(session->socket_fd, OP_GET_LOGS_RES, res_str);
     free(res_str);
     cJSON_Delete(logs);
+}
+
+static bool populate_question_from_json(cJSON *json, Question *q, char **out_err) {
+    cJSON *content = cJSON_GetObjectItem(json, "content");
+    cJSON *opt_a = cJSON_GetObjectItem(json, "optionA");
+    cJSON *opt_b = cJSON_GetObjectItem(json, "optionB");
+    cJSON *opt_c = cJSON_GetObjectItem(json, "optionC");
+    cJSON *opt_d = cJSON_GetObjectItem(json, "optionD");
+    cJSON *corr = cJSON_GetObjectItem(json, "correctOption");
+    cJSON *exp = cJSON_GetObjectItem(json, "explanation");
+    cJSON *cat = cJSON_GetObjectItem(json, "category");
+    cJSON *diff = cJSON_GetObjectItem(json, "difficulty");
+    cJSON *pub = cJSON_GetObjectItem(json, "isPublic");
+
+    if (!content || !content->valuestring || strlen(content->valuestring) == 0 ||
+        !opt_a || !opt_a->valuestring || strlen(opt_a->valuestring) == 0 ||
+        !opt_b || !opt_b->valuestring || strlen(opt_b->valuestring) == 0 ||
+        !opt_c || !opt_c->valuestring || strlen(opt_c->valuestring) == 0 ||
+        !opt_d || !opt_d->valuestring || strlen(opt_d->valuestring) == 0 ||
+        !corr || !corr->valuestring) {
+        if (out_err) *out_err = "Question content, all 4 options, and correctOption are required.";
+        return false;
+    }
+
+    const char *c_str = corr->valuestring;
+    if (strcasecmp(c_str, "A") != 0 && strcasecmp(c_str, "B") != 0 &&
+        strcasecmp(c_str, "C") != 0 && strcasecmp(c_str, "D") != 0) {
+        if (out_err) *out_err = "correctOption must be A, B, C, or D.";
+        return false;
+    }
+
+    const char *d_str = (diff && diff->valuestring && strlen(diff->valuestring) > 0) ? diff->valuestring : "MEDIUM";
+    const char *canon_diff = "MEDIUM";
+    if (strcasecmp(d_str, "EASY") == 0) canon_diff = "EASY";
+    else if (strcasecmp(d_str, "MEDIUM") == 0) canon_diff = "MEDIUM";
+    else if (strcasecmp(d_str, "HARD") == 0) canon_diff = "HARD";
+    else {
+        if (out_err) *out_err = "difficulty must be EASY, MEDIUM, or HARD.";
+        return false;
+    }
+
+    const char *cat_str = (cat && cat->valuestring && strlen(cat->valuestring) > 0) ? cat->valuestring : "Computer Networking";
+
+    strncpy(q->content, content->valuestring, sizeof(q->content) - 1);
+    strncpy(q->option_a, opt_a->valuestring, sizeof(q->option_a) - 1);
+    strncpy(q->option_b, opt_b->valuestring, sizeof(q->option_b) - 1);
+    strncpy(q->option_c, opt_c->valuestring, sizeof(q->option_c) - 1);
+    strncpy(q->option_d, opt_d->valuestring, sizeof(q->option_d) - 1);
+    q->correct_option[0] = (c_str[0] >= 'a' && c_str[0] <= 'z') ? (char)(c_str[0] - 32) : c_str[0];
+    q->correct_option[1] = '\0';
+    strncpy(q->explanation, (exp && exp->valuestring) ? exp->valuestring : "", sizeof(q->explanation) - 1);
+    strncpy(q->category, cat_str, sizeof(q->category) - 1);
+    strncpy(q->difficulty, canon_diff, sizeof(q->difficulty) - 1);
+    q->is_public = (pub && cJSON_IsBool(pub)) ? cJSON_IsTrue(pub) : true;
+    return true;
+}
+
+static void handle_question_list(ClientSession *session, const char *payload) {
+    if (!session->is_authenticated) {
+        send_error(session->socket_fd, OP_QUESTION_LIST_RES, STATUS_UNAUTHORIZED, "Login required");
+        return;
+    }
+    if (!is_teacher_or_admin(session)) {
+        send_error(session->socket_fd, OP_QUESTION_LIST_RES, STATUS_FORBIDDEN, "Only TEACHER or ADMIN can access question bank management!");
+        return;
+    }
+
+    const char *cat = "ALL";
+    const char *diff = "ALL";
+    bool mine_only = false;
+    const char *author_filter = "";
+    cJSON *json = (payload && strlen(payload) > 0) ? cJSON_Parse(payload) : NULL;
+    if (json) {
+        cJSON *c_item = cJSON_GetObjectItem(json, "category");
+        cJSON *d_item = cJSON_GetObjectItem(json, "difficulty");
+        cJSON *m_item = cJSON_GetObjectItem(json, "mineOnly");
+        cJSON *a_item = cJSON_GetObjectItem(json, "authorFilter");
+        if (c_item && c_item->valuestring) cat = c_item->valuestring;
+        if (d_item && d_item->valuestring) diff = d_item->valuestring;
+        if (m_item && cJSON_IsTrue(m_item)) mine_only = true;
+        if (a_item && a_item->valuestring) author_filter = a_item->valuestring;
+    }
+
+    cJSON *arr = db_get_questions_for_management(session->user.username, session->user.role,
+                                                 cat, diff, mine_only, author_filter);
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "success", true);
+    cJSON_AddItemToObject(res, "questions", arr);
+    char *res_str = cJSON_PrintUnformatted(res);
+    send_ok(session->socket_fd, OP_QUESTION_LIST_RES, res_str);
+    free(res_str);
+    cJSON_Delete(res);
+    if (json) cJSON_Delete(json);
+}
+
+static void handle_question_add(ClientSession *session, const char *payload) {
+    if (!session->is_authenticated) {
+        send_error(session->socket_fd, OP_QUESTION_ADD_RES, STATUS_UNAUTHORIZED, "Login required");
+        return;
+    }
+    if (!is_teacher_or_admin(session)) {
+        send_error(session->socket_fd, OP_QUESTION_ADD_RES, STATUS_FORBIDDEN, "Only TEACHER or ADMIN can create questions!");
+        return;
+    }
+    cJSON *json = cJSON_Parse(payload);
+    if (!json) {
+        send_error(session->socket_fd, OP_QUESTION_ADD_RES, STATUS_BAD_REQUEST, "Invalid JSON payload");
+        return;
+    }
+
+    Question q;
+    memset(&q, 0, sizeof(Question));
+    char *err = NULL;
+    if (!populate_question_from_json(json, &q, &err)) {
+        cJSON_Delete(json);
+        send_error(session->socket_fd, OP_QUESTION_ADD_RES, STATUS_BAD_REQUEST, err);
+        return;
+    }
+    snprintf(q.created_by, sizeof(q.created_by), "%s", session->user.username);
+
+    int new_id = db_add_question_returning_id(&q);
+    cJSON_Delete(json);
+    if (new_id > 0) {
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "success", true);
+        cJSON_AddNumberToObject(res, "id", new_id);
+        cJSON_AddStringToObject(res, "message", "Question created successfully");
+        char *res_str = cJSON_PrintUnformatted(res);
+        send_ok(session->socket_fd, OP_QUESTION_ADD_RES, res_str);
+        free(res_str);
+        cJSON_Delete(res);
+
+        char details[128];
+        snprintf(details, sizeof(details), "Created question #%d (%s, %s)", new_id, q.category, q.is_public ? "PUBLIC" : "EXAM_ONLY");
+        db_log_activity(session->user.username, "ADD_QUESTION", details, session->client_ip);
+    } else {
+        send_error(session->socket_fd, OP_QUESTION_ADD_RES, STATUS_SERVER_ERROR, "Failed to insert question");
+    }
+}
+
+static void handle_question_update(ClientSession *session, const char *payload) {
+    if (!session->is_authenticated) {
+        send_error(session->socket_fd, OP_QUESTION_UPDATE_RES, STATUS_UNAUTHORIZED, "Login required");
+        return;
+    }
+    if (!is_teacher_or_admin(session)) {
+        send_error(session->socket_fd, OP_QUESTION_UPDATE_RES, STATUS_FORBIDDEN, "Only TEACHER or ADMIN can edit questions!");
+        return;
+    }
+    cJSON *json = cJSON_Parse(payload);
+    if (!json) {
+        send_error(session->socket_fd, OP_QUESTION_UPDATE_RES, STATUS_BAD_REQUEST, "Invalid JSON payload");
+        return;
+    }
+    cJSON *id_item = cJSON_GetObjectItem(json, "id");
+    int qid = (id_item && cJSON_IsNumber(id_item)) ? id_item->valueint : 0;
+    if (qid <= 0) {
+        cJSON_Delete(json);
+        send_error(session->socket_fd, OP_QUESTION_UPDATE_RES, STATUS_BAD_REQUEST, "Missing valid question id");
+        return;
+    }
+
+    Question existing;
+    if (!db_get_question_by_id(qid, &existing)) {
+        cJSON_Delete(json);
+        send_error(session->socket_fd, OP_QUESTION_UPDATE_RES, STATUS_NOT_FOUND, "Question not found");
+        return;
+    }
+    if (!is_admin(session) && strcasecmp(existing.created_by, session->user.username) != 0) {
+        cJSON_Delete(json);
+        send_error(session->socket_fd, OP_QUESTION_UPDATE_RES, STATUS_FORBIDDEN, "Teachers can only edit their own questions!");
+        return;
+    }
+
+    Question q;
+    memset(&q, 0, sizeof(Question));
+    q.id = qid;
+    char *err = NULL;
+    if (!populate_question_from_json(json, &q, &err)) {
+        cJSON_Delete(json);
+        send_error(session->socket_fd, OP_QUESTION_UPDATE_RES, STATUS_BAD_REQUEST, err);
+        return;
+    }
+    cJSON_Delete(json);
+
+    if (db_update_question(&q)) {
+        send_ok(session->socket_fd, OP_QUESTION_UPDATE_RES, "{\"success\":true,\"message\":\"Question updated successfully\"}");
+        char details[128];
+        snprintf(details, sizeof(details), "Updated question #%d (owner: %s)", qid, existing.created_by);
+        db_log_activity(session->user.username, "UPDATE_QUESTION", details, session->client_ip);
+    } else {
+        send_error(session->socket_fd, OP_QUESTION_UPDATE_RES, STATUS_SERVER_ERROR, "Failed to update question");
+    }
+}
+
+static void handle_question_delete(ClientSession *session, const char *payload) {
+    if (!session->is_authenticated) {
+        send_error(session->socket_fd, OP_QUESTION_DELETE_RES, STATUS_UNAUTHORIZED, "Login required");
+        return;
+    }
+    if (!is_teacher_or_admin(session)) {
+        send_error(session->socket_fd, OP_QUESTION_DELETE_RES, STATUS_FORBIDDEN, "Only TEACHER or ADMIN can delete questions!");
+        return;
+    }
+    cJSON *json = cJSON_Parse(payload);
+    if (!json) {
+        send_error(session->socket_fd, OP_QUESTION_DELETE_RES, STATUS_BAD_REQUEST, "Invalid JSON payload");
+        return;
+    }
+    cJSON *id_item = cJSON_GetObjectItem(json, "id");
+    int qid = (id_item && cJSON_IsNumber(id_item)) ? id_item->valueint : 0;
+    cJSON_Delete(json);
+    if (qid <= 0) {
+        send_error(session->socket_fd, OP_QUESTION_DELETE_RES, STATUS_BAD_REQUEST, "Missing valid question id");
+        return;
+    }
+
+    Question existing;
+    if (!db_get_question_by_id(qid, &existing)) {
+        send_error(session->socket_fd, OP_QUESTION_DELETE_RES, STATUS_NOT_FOUND, "Question not found");
+        return;
+    }
+    if (!is_admin(session) && strcasecmp(existing.created_by, session->user.username) != 0) {
+        send_error(session->socket_fd, OP_QUESTION_DELETE_RES, STATUS_FORBIDDEN, "Teachers can only delete their own questions!");
+        return;
+    }
+
+    if (db_delete_question(qid)) {
+        send_ok(session->socket_fd, OP_QUESTION_DELETE_RES, "{\"success\":true,\"message\":\"Question deleted successfully\"}");
+        char details[128];
+        snprintf(details, sizeof(details), "Deleted question #%d (owner: %s)", qid, existing.created_by);
+        db_log_activity(session->user.username, "DELETE_QUESTION", details, session->client_ip);
+    } else {
+        send_error(session->socket_fd, OP_QUESTION_DELETE_RES, STATUS_SERVER_ERROR, "Failed to delete question");
+    }
+}
+
+static void handle_user_list(ClientSession *session) {
+    if (!session->is_authenticated) {
+        send_error(session->socket_fd, OP_USER_LIST_RES, STATUS_UNAUTHORIZED, "Login required");
+        return;
+    }
+    if (!is_admin(session)) {
+        send_error(session->socket_fd, OP_USER_LIST_RES, STATUS_FORBIDDEN, "Only ADMIN can manage users!");
+        return;
+    }
+    cJSON *users = db_get_all_users_json();
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "success", true);
+    cJSON_AddItemToObject(res, "users", users);
+    char *res_str = cJSON_PrintUnformatted(res);
+    send_ok(session->socket_fd, OP_USER_LIST_RES, res_str);
+    free(res_str);
+    cJSON_Delete(res);
+}
+
+static void handle_user_set_role(ClientSession *session, const char *payload) {
+    if (!session->is_authenticated) {
+        send_error(session->socket_fd, OP_USER_SET_ROLE_RES, STATUS_UNAUTHORIZED, "Login required");
+        return;
+    }
+    if (!is_admin(session)) {
+        send_error(session->socket_fd, OP_USER_SET_ROLE_RES, STATUS_FORBIDDEN, "Only ADMIN can change user roles!");
+        return;
+    }
+    cJSON *json = cJSON_Parse(payload);
+    if (!json) {
+        send_error(session->socket_fd, OP_USER_SET_ROLE_RES, STATUS_BAD_REQUEST, "Invalid JSON payload");
+        return;
+    }
+    cJSON *u_item = cJSON_GetObjectItem(json, "username");
+    cJSON *r_item = cJSON_GetObjectItem(json, "role");
+    if (!u_item || !u_item->valuestring || !r_item || !r_item->valuestring) {
+        cJSON_Delete(json);
+        send_error(session->socket_fd, OP_USER_SET_ROLE_RES, STATUS_BAD_REQUEST, "username and role are required");
+        return;
+    }
+    if (strcasecmp(u_item->valuestring, session->user.username) == 0) {
+        cJSON_Delete(json);
+        send_error(session->socket_fd, OP_USER_SET_ROLE_RES, STATUS_BAD_REQUEST, "Admin cannot change their own role!");
+        return;
+    }
+
+    char *err = NULL;
+    if (db_set_user_role(u_item->valuestring, r_item->valuestring, &err)) {
+        session_update_role_by_username(u_item->valuestring, r_item->valuestring);
+        send_ok(session->socket_fd, OP_USER_SET_ROLE_RES, "{\"success\":true,\"message\":\"User role updated successfully\"}");
+        char details[128];
+        snprintf(details, sizeof(details), "Set role of @%s to %s", u_item->valuestring, r_item->valuestring);
+        db_log_activity(session->user.username, "SET_USER_ROLE", details, session->client_ip);
+    } else {
+        send_error(session->socket_fd, OP_USER_SET_ROLE_RES, STATUS_BAD_REQUEST, err ? err : "Failed to update role");
+        if (err) free(err);
+    }
+    cJSON_Delete(json);
 }
 
 static void handle_update_profile(ClientSession *session, const char *payload) {
@@ -663,7 +1011,7 @@ static void handle_completed_room_result(ClientSession *session, const char *pay
         return;
     }
 
-    cJSON *res = room_get_completed_result_json(code_item->valuestring);
+    cJSON *res = room_get_completed_result_json(code_item->valuestring, session->user.username, is_admin(session));
     if (res) {
         char *res_str = cJSON_PrintUnformatted(res);
         send_ok(session->socket_fd, OP_COMPLETED_ROOM_RESULT_RES, res_str);
@@ -741,6 +1089,8 @@ void dispatch_packet(ClientSession *session, const PacketHeader *header, const c
         case OP_REGISTER_REQ:         handle_register(session, payload); break;
         case OP_LOGOUT_REQ:           handle_logout(session); break;
         case OP_UPDATE_PROFILE_REQ:   handle_update_profile(session, payload); break;
+        case OP_USER_LIST_REQ:        handle_user_list(session); break;
+        case OP_USER_SET_ROLE_REQ:    handle_user_set_role(session, payload); break;
         case OP_SESSION_CHECK_REQ:
             if (session->is_authenticated) {
                 send_ok(session->socket_fd, OP_SESSION_CHECK_RES, "{\"authenticated\":true}");
@@ -759,7 +1109,7 @@ void dispatch_packet(ClientSession *session, const PacketHeader *header, const c
         case OP_TOGGLE_READY_REQ:     handle_toggle_ready(session); break;
         case OP_START_ROOM_REQ:       handle_start_room(session); break;
         case OP_LEAVE_ROOM_REQ:       handle_leave_room(session); break;
-        case OP_HOST_END_EXAM_REQ:    handle_host_end_exam(session); break;
+        case OP_HOST_END_EXAM_REQ:    handle_host_end_exam(session, payload); break;
         case OP_SUBMIT_ANSWER_REQ:    handle_submit_answer(session, payload); break;
         case OP_SUBMIT_EXAM_REQ:      handle_submit_exam(session, payload); break;
         case OP_CHEAT_ALERT:          handle_cheat_alert(session, payload); break;
@@ -769,6 +1119,10 @@ void dispatch_packet(ClientSession *session, const PacketHeader *header, const c
         case OP_USER_STATS_REQ:       handle_user_stats(session); break;
         case OP_LEADERBOARD_REQ:      handle_leaderboard(session, payload); break;
         case OP_GET_LOGS_REQ:         handle_get_logs(session); break;
+        case OP_QUESTION_LIST_REQ:    handle_question_list(session, payload); break;
+        case OP_QUESTION_ADD_REQ:     handle_question_add(session, payload); break;
+        case OP_QUESTION_UPDATE_REQ:  handle_question_update(session, payload); break;
+        case OP_QUESTION_DELETE_REQ:  handle_question_delete(session, payload); break;
 
         default:
             fprintf(stderr, "[WARN] Unhandled OpCode: 0x%04X\n", op);

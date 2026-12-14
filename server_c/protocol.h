@@ -59,6 +59,10 @@ typedef struct {
 #define OP_UPDATE_PROFILE_RES 0x1008
 #define OP_SESSION_CHECK_REQ  0x1009
 #define OP_SESSION_CHECK_RES  0x100A
+#define OP_USER_LIST_REQ      0x1010
+#define OP_USER_LIST_RES      0x1011
+#define OP_USER_SET_ROLE_REQ  0x1012
+#define OP_USER_SET_ROLE_RES  0x1013
 
 // 0x2000: Room & Lobby Coordination
 #define OP_CREATE_ROOM_REQ    0x2001
@@ -95,6 +99,7 @@ typedef struct {
 #define OP_EVENT_EXAM_TICK    0x3010
 #define OP_EVENT_PARTICIPANT_SUBMITTED 0x3011
 #define OP_CHEAT_ALERT        0x3012
+#define OP_EVENT_CHEAT_ALERT  0x3013
 
 // 0x4000: Practice Mode (Solo)
 #define OP_PRACTICE_REQ       0x4001

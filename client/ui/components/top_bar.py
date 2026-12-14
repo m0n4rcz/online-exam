@@ -30,7 +30,7 @@ class TopBar(ctk.CTkFrame):
         logo_badge = ctk.CTkLabel(
             left_box,
             text="HE",
-            font=("Segoe UI", 13, "bold"),
+            font=(theme.FONT_FAMILY, 13, "bold"),
             width=34,
             height=34,
             corner_radius=8,
@@ -65,9 +65,11 @@ class TopBar(ctk.CTkFrame):
         tabs = [
             ("rooms", "Phòng thi"),
             ("practice", "Luyện tập"),
+            ("questions", "Câu hỏi"),
             ("grades", "Kết quả"),
             ("leaderboard", "Xếp hạng"),
-            ("logs", "Nhật ký")
+            ("logs", "Nhật ký"),
+            ("admin", "Quản trị")
         ]
         
         for key, label in tabs:
@@ -79,12 +81,13 @@ class TopBar(ctk.CTkFrame):
                 text_color=theme.GOOGLE_BLUE if key == self.active_tab else theme.TEXT_SECONDARY[0],
                 hover_color=theme.GOOGLE_BLUE_LIGHT,
                 corner_radius=8,
-                width=82,
+                width=78,
                 height=36,
                 command=lambda k=key: self._on_tab_click(k)
             )
-            btn.pack(side="left", padx=2)
             self.tab_buttons[key] = btn
+            if key not in ("questions", "admin"):
+                btn.pack(side="left", padx=2)
 
         # 3. Right Status & Profile Area
         self.right_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -127,7 +130,7 @@ class TopBar(ctk.CTkFrame):
         self.role_badge = ctk.CTkLabel(
             self.user_meta_frame,
             text="GUEST",
-            font=("Segoe UI", 9, "bold"),
+            font=(theme.FONT_FAMILY, 9, "bold"),
             fg_color=theme.SURFACE_ALT,
             text_color=theme.TEXT_SECONDARY,
             corner_radius=6,
@@ -195,15 +198,29 @@ class TopBar(ctk.CTkFrame):
             self.user_name_label.configure(text=name)
             
             # Role styling
-            if role == "ADMIN":
+            role_upper = role.upper()
+            if role_upper == "ADMIN":
                 self.role_badge.configure(text="ADMIN", fg_color=theme.GOOGLE_RED_LIGHT, text_color=theme.GOOGLE_RED)
                 self.avatar_label.configure(fg_color=theme.GOOGLE_RED)
-            elif role == "TEACHER":
+            elif role_upper == "TEACHER":
                 self.role_badge.configure(text="GIẢNG VIÊN", fg_color=theme.CLASSROOM_GREEN_LIGHT, text_color=theme.CLASSROOM_GREEN)
                 self.avatar_label.configure(fg_color=theme.CLASSROOM_GREEN)
             else:
                 self.role_badge.configure(text="SINH VIÊN", fg_color=theme.GOOGLE_BLUE_LIGHT, text_color=theme.GOOGLE_BLUE)
                 self.avatar_label.configure(fg_color=theme.GOOGLE_BLUE)
+
+            # Re-pack navigation tabs strictly according to RBAC role
+            for btn in self.tab_buttons.values():
+                btn.pack_forget()
+            visible_keys = ["rooms", "practice"]
+            if role_upper in ("TEACHER", "ADMIN"):
+                visible_keys.append("questions")
+            visible_keys.extend(["grades", "leaderboard", "logs"])
+            if role_upper == "ADMIN":
+                visible_keys.append("admin")
+            for k in visible_keys:
+                if k in self.tab_buttons:
+                    self.tab_buttons[k].pack(side="left", padx=2)
                 
             self.profile_box.pack(side="left")
             self.profile_btn.pack(side="left", padx=(0, 6))

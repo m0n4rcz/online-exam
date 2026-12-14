@@ -25,6 +25,36 @@ static const char* normalize_category(const char *cat) {
     return cat;
 }
 
+static bool table_has_column(const char *table, const char *col_name) {
+    char pragma[128];
+    snprintf(pragma, sizeof(pragma), "PRAGMA table_info(%s);", table);
+    sqlite3_stmt *stmt = NULL;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, pragma, -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(stmt, 1);
+            if (name && strcasecmp(name, col_name) == 0) {
+                found = true;
+                break;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    return found;
+}
+
+static void migrate_schema(void) {
+    if (!table_has_column("questions", "created_by")) {
+        sqlite3_exec(db, "ALTER TABLE questions ADD COLUMN created_by TEXT NOT NULL DEFAULT 'system';", NULL, NULL, NULL);
+    }
+    if (!table_has_column("questions", "is_public")) {
+        sqlite3_exec(db, "ALTER TABLE questions ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1;", NULL, NULL, NULL);
+    }
+    if (!table_has_column("exam_records", "cheat_count")) {
+        sqlite3_exec(db, "ALTER TABLE exam_records ADD COLUMN cheat_count INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
+    }
+}
+
 static void create_tables_if_not_exist(void) {
     const char *sql_users = 
         "CREATE TABLE IF NOT EXISTS users ("
@@ -48,6 +78,8 @@ static void create_tables_if_not_exist(void) {
         "explanation TEXT,"
         "category TEXT NOT NULL,"
         "difficulty TEXT NOT NULL,"
+        "created_by TEXT NOT NULL DEFAULT 'system',"
+        "is_public INTEGER NOT NULL DEFAULT 1,"
         "created_at INTEGER NOT NULL);";
 
     const char *sql_records = 
@@ -63,6 +95,7 @@ static void create_tables_if_not_exist(void) {
         "correct_count INTEGER NOT NULL,"
         "total_questions INTEGER NOT NULL,"
         "time_spent_seconds INTEGER NOT NULL,"
+        "cheat_count INTEGER NOT NULL DEFAULT 0,"
         "taken_at INTEGER NOT NULL);";
 
     const char *sql_logs = 
@@ -79,6 +112,8 @@ static void create_tables_if_not_exist(void) {
     sqlite3_exec(db, sql_questions, NULL, NULL, &err_msg);
     sqlite3_exec(db, sql_records, NULL, NULL, &err_msg);
     sqlite3_exec(db, sql_logs, NULL, NULL, &err_msg);
+
+    migrate_schema();
 
     // Performance optimizations
     sqlite3_exec(db, "PRAGMA journal_mode = WAL;", NULL, NULL, NULL);
@@ -311,24 +346,32 @@ bool db_update_user_profile(const char *username, const char *display_name, cons
     return ok;
 }
 
-int db_get_questions(const char *category, const char *difficulty, int count, Question **out_questions) {
+int db_get_questions_filtered(const char *category, const char *difficulty, int count,
+                              const char *author_only, const char *viewer_owner, bool public_only,
+                              Question **out_questions) {
     if (count <= 0) count = 5;
     const char *norm_cat = normalize_category(category);
     pthread_mutex_lock(&db_mutex);
 
-    const char *sql = NULL;
     bool filter_cat = (norm_cat && strlen(norm_cat) > 0 && strcasecmp(norm_cat, "ALL") != 0);
     bool filter_diff = (difficulty && strlen(difficulty) > 0 && strcasecmp(difficulty, "ALL") != 0);
+    bool filter_author = (author_only && strlen(author_only) > 0);
+    bool filter_viewer = (!filter_author && !public_only && viewer_owner && strlen(viewer_owner) > 0);
 
-    if (filter_cat && filter_diff) {
-        sql = "SELECT id, content, option_a, option_b, option_c, option_d, correct_option, explanation, category, difficulty FROM questions WHERE category = ? COLLATE NOCASE AND difficulty = ? COLLATE NOCASE ORDER BY RANDOM() LIMIT ?;";
-    } else if (filter_cat) {
-        sql = "SELECT id, content, option_a, option_b, option_c, option_d, correct_option, explanation, category, difficulty FROM questions WHERE category = ? COLLATE NOCASE ORDER BY RANDOM() LIMIT ?;";
-    } else if (filter_diff) {
-        sql = "SELECT id, content, option_a, option_b, option_c, option_d, correct_option, explanation, category, difficulty FROM questions WHERE difficulty = ? COLLATE NOCASE ORDER BY RANDOM() LIMIT ?;";
-    } else {
-        sql = "SELECT id, content, option_a, option_b, option_c, option_d, correct_option, explanation, category, difficulty FROM questions ORDER BY RANDOM() LIMIT ?;";
+    char sql[512] =
+        "SELECT id, content, option_a, option_b, option_c, option_d, correct_option, "
+        "explanation, category, difficulty, COALESCE(created_by, 'system'), COALESCE(is_public, 1) "
+        "FROM questions WHERE 1=1";
+    if (filter_cat) strncat(sql, " AND category = ? COLLATE NOCASE", sizeof(sql) - strlen(sql) - 1);
+    if (filter_diff) strncat(sql, " AND difficulty = ? COLLATE NOCASE", sizeof(sql) - strlen(sql) - 1);
+    if (filter_author) {
+        strncat(sql, " AND created_by = ? COLLATE NOCASE", sizeof(sql) - strlen(sql) - 1);
+    } else if (public_only) {
+        strncat(sql, " AND COALESCE(is_public, 1) = 1", sizeof(sql) - strlen(sql) - 1);
+    } else if (filter_viewer) {
+        strncat(sql, " AND (COALESCE(is_public, 1) = 1 OR created_by = ? COLLATE NOCASE)", sizeof(sql) - strlen(sql) - 1);
     }
+    strncat(sql, " ORDER BY RANDOM() LIMIT ?;", sizeof(sql) - strlen(sql) - 1);
 
     sqlite3_stmt *stmt;
     int fetched = 0;
@@ -338,6 +381,8 @@ int db_get_questions(const char *category, const char *difficulty, int count, Qu
         int bind_idx = 1;
         if (filter_cat) sqlite3_bind_text(stmt, bind_idx++, norm_cat, -1, SQLITE_STATIC);
         if (filter_diff) sqlite3_bind_text(stmt, bind_idx++, difficulty, -1, SQLITE_STATIC);
+        if (filter_author) sqlite3_bind_text(stmt, bind_idx++, author_only, -1, SQLITE_STATIC);
+        else if (filter_viewer) sqlite3_bind_text(stmt, bind_idx++, viewer_owner, -1, SQLITE_STATIC);
         sqlite3_bind_int(stmt, bind_idx, count);
 
         list = (Question *)calloc((size_t)count, sizeof(Question));
@@ -353,6 +398,8 @@ int db_get_questions(const char *category, const char *difficulty, int count, Qu
             strncpy(q->explanation, safe_col_text(stmt, 7), sizeof(q->explanation) - 1);
             strncpy(q->category, safe_col_text(stmt, 8), sizeof(q->category) - 1);
             strncpy(q->difficulty, safe_col_text(stmt, 9), sizeof(q->difficulty) - 1);
+            strncpy(q->created_by, safe_col_text(stmt, 10), sizeof(q->created_by) - 1);
+            q->is_public = (sqlite3_column_int(stmt, 11) != 0);
             fetched++;
         }
         sqlite3_finalize(stmt);
@@ -363,27 +410,35 @@ int db_get_questions(const char *category, const char *difficulty, int count, Qu
     return fetched;
 }
 
+int db_get_questions(const char *category, const char *difficulty, int count, Question **out_questions) {
+    return db_get_questions_filtered(category, difficulty, count, NULL, NULL, true, out_questions);
+}
+
 bool db_get_question_by_id(int question_id, Question *out_q) {
     if (!out_q) return false;
     memset(out_q, 0, sizeof(Question));
     pthread_mutex_lock(&db_mutex);
     sqlite3_stmt *stmt;
-    const char *sql = "SELECT id, content, option_a, option_b, option_c, option_d, correct_option, explanation, category, difficulty FROM questions WHERE id = ?;";
+    const char *sql =
+        "SELECT id, content, option_a, option_b, option_c, option_d, correct_option, "
+        "explanation, category, difficulty, COALESCE(created_by, 'system'), COALESCE(is_public, 1) "
+        "FROM questions WHERE id = ?;";
     bool found = false;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_int(stmt, 1, question_id);
         if (sqlite3_step(stmt) == SQLITE_ROW) {
             out_q->id = sqlite3_column_int(stmt, 0);
-            strncpy(out_q->content, (const char*)sqlite3_column_text(stmt, 1), sizeof(out_q->content) - 1);
-            strncpy(out_q->option_a, (const char*)sqlite3_column_text(stmt, 2), sizeof(out_q->option_a) - 1);
-            strncpy(out_q->option_b, (const char*)sqlite3_column_text(stmt, 3), sizeof(out_q->option_b) - 1);
-            strncpy(out_q->option_c, (const char*)sqlite3_column_text(stmt, 4), sizeof(out_q->option_c) - 1);
-            strncpy(out_q->option_d, (const char*)sqlite3_column_text(stmt, 5), sizeof(out_q->option_d) - 1);
-            strncpy(out_q->correct_option, (const char*)sqlite3_column_text(stmt, 6), sizeof(out_q->correct_option) - 1);
-            const char *exp = (const char*)sqlite3_column_text(stmt, 7);
-            strncpy(out_q->explanation, exp ? exp : "", sizeof(out_q->explanation) - 1);
-            strncpy(out_q->category, (const char*)sqlite3_column_text(stmt, 8), sizeof(out_q->category) - 1);
-            strncpy(out_q->difficulty, (const char*)sqlite3_column_text(stmt, 9), sizeof(out_q->difficulty) - 1);
+            strncpy(out_q->content, safe_col_text(stmt, 1), sizeof(out_q->content) - 1);
+            strncpy(out_q->option_a, safe_col_text(stmt, 2), sizeof(out_q->option_a) - 1);
+            strncpy(out_q->option_b, safe_col_text(stmt, 3), sizeof(out_q->option_b) - 1);
+            strncpy(out_q->option_c, safe_col_text(stmt, 4), sizeof(out_q->option_c) - 1);
+            strncpy(out_q->option_d, safe_col_text(stmt, 5), sizeof(out_q->option_d) - 1);
+            strncpy(out_q->correct_option, safe_col_text(stmt, 6), sizeof(out_q->correct_option) - 1);
+            strncpy(out_q->explanation, safe_col_text(stmt, 7), sizeof(out_q->explanation) - 1);
+            strncpy(out_q->category, safe_col_text(stmt, 8), sizeof(out_q->category) - 1);
+            strncpy(out_q->difficulty, safe_col_text(stmt, 9), sizeof(out_q->difficulty) - 1);
+            strncpy(out_q->created_by, safe_col_text(stmt, 10), sizeof(out_q->created_by) - 1);
+            out_q->is_public = (sqlite3_column_int(stmt, 11) != 0);
             found = true;
         }
         sqlite3_finalize(stmt);
@@ -392,11 +447,15 @@ bool db_get_question_by_id(int question_id, Question *out_q) {
     return found;
 }
 
-bool db_save_exam_record(const char *username, const char *test_type, const char *title,
-                         const char *room_code, const char *topic, const char *difficulty,
-                         double score, int correct_count, int total_questions, int time_spent_seconds) {
+bool db_save_exam_record_ex(const char *username, const char *test_type, const char *title,
+                            const char *room_code, const char *topic, const char *difficulty,
+                            double score, int correct_count, int total_questions,
+                            int time_spent_seconds, int cheat_count) {
     pthread_mutex_lock(&db_mutex);
-    const char *sql = "INSERT INTO exam_records (username, test_type, title, room_code, topic, difficulty, score, correct_count, total_questions, time_spent_seconds, taken_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+    const char *sql =
+        "INSERT INTO exam_records (username, test_type, title, room_code, topic, difficulty, "
+        "score, correct_count, total_questions, time_spent_seconds, cheat_count, taken_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
     sqlite3_stmt *stmt;
     bool success = false;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
@@ -410,7 +469,8 @@ bool db_save_exam_record(const char *username, const char *test_type, const char
         sqlite3_bind_int(stmt, 8, correct_count);
         sqlite3_bind_int(stmt, 9, total_questions);
         sqlite3_bind_int(stmt, 10, time_spent_seconds);
-        sqlite3_bind_int64(stmt, 11, (long long)time(NULL) * 1000);
+        sqlite3_bind_int(stmt, 11, cheat_count);
+        sqlite3_bind_int64(stmt, 12, (long long)time(NULL) * 1000);
         if (sqlite3_step(stmt) == SQLITE_DONE) {
             success = true;
         }
@@ -420,10 +480,20 @@ bool db_save_exam_record(const char *username, const char *test_type, const char
     return success;
 }
 
+bool db_save_exam_record(const char *username, const char *test_type, const char *title,
+                         const char *room_code, const char *topic, const char *difficulty,
+                         double score, int correct_count, int total_questions, int time_spent_seconds) {
+    return db_save_exam_record_ex(username, test_type, title, room_code, topic, difficulty,
+                                  score, correct_count, total_questions, time_spent_seconds, 0);
+}
+
 cJSON* db_get_user_history(const char *username) {
     pthread_mutex_lock(&db_mutex);
     cJSON *arr = cJSON_CreateArray();
-    const char *sql = "SELECT id, username, test_type, title, room_code, topic, difficulty, score, correct_count, total_questions, time_spent_seconds, taken_at FROM exam_records WHERE username = ? COLLATE NOCASE ORDER BY taken_at DESC;";
+    const char *sql =
+        "SELECT id, username, test_type, title, room_code, topic, difficulty, score, "
+        "correct_count, total_questions, time_spent_seconds, COALESCE(cheat_count, 0), taken_at "
+        "FROM exam_records WHERE username = ? COLLATE NOCASE ORDER BY taken_at DESC;";
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, username, -1, SQLITE_STATIC);
@@ -440,7 +510,8 @@ cJSON* db_get_user_history(const char *username) {
             cJSON_AddNumberToObject(item, "correctCount", sqlite3_column_int(stmt, 8));
             cJSON_AddNumberToObject(item, "totalQuestions", sqlite3_column_int(stmt, 9));
             cJSON_AddNumberToObject(item, "timeSpentSeconds", sqlite3_column_int(stmt, 10));
-            cJSON_AddNumberToObject(item, "takenAt", (double)sqlite3_column_int64(stmt, 11));
+            cJSON_AddNumberToObject(item, "cheatCount", sqlite3_column_int(stmt, 11));
+            cJSON_AddNumberToObject(item, "takenAt", (double)sqlite3_column_int64(stmt, 12));
             cJSON_AddItemToArray(arr, item);
         }
         sqlite3_finalize(stmt);
@@ -552,7 +623,7 @@ cJSON* db_get_room_results(const char *room_code, long long min_taken_at) {
 
     const char *sql =
         "SELECT r.username, COALESCE(u.display_name, r.username), r.score, r.correct_count, "
-        "r.total_questions, r.time_spent_seconds, r.taken_at "
+        "r.total_questions, r.time_spent_seconds, COALESCE(r.cheat_count, 0), r.taken_at "
         "FROM exam_records r LEFT JOIN users u ON r.username = u.username "
         "WHERE r.room_code = ? COLLATE NOCASE AND r.test_type = 'MULTIPLAYER' AND r.taken_at >= ? "
         "ORDER BY r.score DESC, r.time_spent_seconds ASC, r.taken_at ASC;";
@@ -571,7 +642,8 @@ cJSON* db_get_room_results(const char *room_code, long long min_taken_at) {
             cJSON_AddNumberToObject(item, "correctCount", sqlite3_column_int(stmt, 3));
             cJSON_AddNumberToObject(item, "totalQuestions", sqlite3_column_int(stmt, 4));
             cJSON_AddNumberToObject(item, "timeSpentSeconds", sqlite3_column_int(stmt, 5));
-            cJSON_AddNumberToObject(item, "takenAt", (double)sqlite3_column_int64(stmt, 6));
+            cJSON_AddNumberToObject(item, "cheatCount", sqlite3_column_int(stmt, 6));
+            cJSON_AddNumberToObject(item, "takenAt", (double)sqlite3_column_int64(stmt, 7));
             cJSON_AddItemToArray(arr, item);
         }
         sqlite3_finalize(stmt);
@@ -638,4 +710,268 @@ cJSON* db_get_user_activity_logs(const char *username, int limit) {
     cJSON *arr = query_logs_locked(username, limit);
     pthread_mutex_unlock(&db_mutex);
     return arr;
+}
+
+cJSON* db_get_teacher_activity_logs(const char *teacher_username, int limit) {
+    pthread_mutex_lock(&db_mutex);
+    cJSON *arr = cJSON_CreateArray();
+    if (!teacher_username || strlen(teacher_username) == 0) {
+        pthread_mutex_unlock(&db_mutex);
+        return arr;
+    }
+    if (limit <= 0) limit = 100;
+
+    const char *sql =
+        "SELECT id, timestamp, username, action, details, ip_address FROM activity_logs "
+        "WHERE username = ? COLLATE NOCASE "
+        "   OR details IN (SELECT details FROM activity_logs WHERE username = ? COLLATE NOCASE AND action = 'CREATE_ROOM') "
+        "   OR (action = 'CHEAT_ALERT' AND EXISTS ("
+        "       SELECT 1 FROM activity_logs c "
+        "       WHERE c.username = ? COLLATE NOCASE AND c.action = 'CREATE_ROOM' "
+        "       AND activity_logs.details LIKE 'Room ' || c.details || ':%'"
+        "   )) "
+        "ORDER BY timestamp DESC LIMIT ?;";
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, teacher_username, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, teacher_username, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, teacher_username, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 4, limit);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            cJSON *item = cJSON_CreateObject();
+            cJSON_AddNumberToObject(item, "id", sqlite3_column_int(stmt, 0));
+            cJSON_AddNumberToObject(item, "timestamp", (double)sqlite3_column_int64(stmt, 1));
+            cJSON_AddStringToObject(item, "username", safe_col_text(stmt, 2));
+            cJSON_AddStringToObject(item, "action", safe_col_text(stmt, 3));
+            cJSON_AddStringToObject(item, "details", safe_col_text(stmt, 4));
+            cJSON_AddStringToObject(item, "ipAddress", safe_col_text(stmt, 5));
+            cJSON_AddItemToArray(arr, item);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return arr;
+}
+
+cJSON* db_get_questions_for_management(const char *requester_username, const char *requester_role,
+                                       const char *category, const char *difficulty,
+                                       bool mine_only, const char *author_filter) {
+    bool is_adm = (requester_role && strcasecmp(requester_role, "ADMIN") == 0);
+    const char *norm_cat = normalize_category(category);
+    bool filter_cat = (norm_cat && strlen(norm_cat) > 0 && strcasecmp(norm_cat, "ALL") != 0);
+    bool filter_diff = (difficulty && strlen(difficulty) > 0 && strcasecmp(difficulty, "ALL") != 0);
+    bool filter_author = (is_adm && author_filter && strlen(author_filter) > 0);
+
+    pthread_mutex_lock(&db_mutex);
+    cJSON *arr = cJSON_CreateArray();
+
+    char sql[768] =
+        "SELECT id, content, option_a, option_b, option_c, option_d, correct_option, "
+        "explanation, category, difficulty, COALESCE(created_by, 'system'), COALESCE(is_public, 1), created_at "
+        "FROM questions WHERE 1=1";
+
+    if (is_adm) {
+        if (mine_only && requester_username && strlen(requester_username) > 0) {
+            strncat(sql, " AND created_by = ? COLLATE NOCASE", sizeof(sql) - strlen(sql) - 1);
+        } else if (filter_author) {
+            strncat(sql, " AND created_by = ? COLLATE NOCASE", sizeof(sql) - strlen(sql) - 1);
+        }
+    } else {
+        if (mine_only) {
+            strncat(sql, " AND created_by = ? COLLATE NOCASE", sizeof(sql) - strlen(sql) - 1);
+        } else {
+            strncat(sql, " AND (COALESCE(is_public, 1) = 1 OR created_by = ? COLLATE NOCASE)", sizeof(sql) - strlen(sql) - 1);
+        }
+    }
+    if (filter_cat) strncat(sql, " AND category = ? COLLATE NOCASE", sizeof(sql) - strlen(sql) - 1);
+    if (filter_diff) strncat(sql, " AND difficulty = ? COLLATE NOCASE", sizeof(sql) - strlen(sql) - 1);
+    strncat(sql, " ORDER BY id DESC;", sizeof(sql) - strlen(sql) - 1);
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        int idx = 1;
+        if (is_adm) {
+            if (mine_only && requester_username && strlen(requester_username) > 0) {
+                sqlite3_bind_text(stmt, idx++, requester_username, -1, SQLITE_STATIC);
+            } else if (filter_author) {
+                sqlite3_bind_text(stmt, idx++, author_filter, -1, SQLITE_STATIC);
+            }
+        } else {
+            sqlite3_bind_text(stmt, idx++, requester_username ? requester_username : "", -1, SQLITE_STATIC);
+        }
+        if (filter_cat) sqlite3_bind_text(stmt, idx++, norm_cat, -1, SQLITE_STATIC);
+        if (filter_diff) sqlite3_bind_text(stmt, idx++, difficulty, -1, SQLITE_STATIC);
+
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *author = safe_col_text(stmt, 10);
+            bool can_edit = is_adm || (requester_username && strcasecmp(author, requester_username) == 0);
+            cJSON *item = cJSON_CreateObject();
+            cJSON_AddNumberToObject(item, "id", sqlite3_column_int(stmt, 0));
+            cJSON_AddStringToObject(item, "content", safe_col_text(stmt, 1));
+            cJSON_AddStringToObject(item, "optionA", safe_col_text(stmt, 2));
+            cJSON_AddStringToObject(item, "optionB", safe_col_text(stmt, 3));
+            cJSON_AddStringToObject(item, "optionC", safe_col_text(stmt, 4));
+            cJSON_AddStringToObject(item, "optionD", safe_col_text(stmt, 5));
+            cJSON_AddStringToObject(item, "correctOption", safe_col_text(stmt, 6));
+            cJSON_AddStringToObject(item, "explanation", safe_col_text(stmt, 7));
+            cJSON_AddStringToObject(item, "category", safe_col_text(stmt, 8));
+            cJSON_AddStringToObject(item, "difficulty", safe_col_text(stmt, 9));
+            cJSON_AddStringToObject(item, "createdBy", author);
+            cJSON_AddBoolToObject(item, "isPublic", sqlite3_column_int(stmt, 11) != 0);
+            cJSON_AddBoolToObject(item, "canEdit", can_edit);
+            cJSON_AddNumberToObject(item, "createdAt", (double)sqlite3_column_int64(stmt, 12));
+            cJSON_AddItemToArray(arr, item);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return arr;
+}
+
+int db_add_question_returning_id(const Question *q) {
+    if (!q) return -1;
+    const char *norm_cat = normalize_category(q->category);
+    pthread_mutex_lock(&db_mutex);
+    const char *sql =
+        "INSERT INTO questions (content, option_a, option_b, option_c, option_d, "
+        "correct_option, explanation, category, difficulty, created_by, is_public, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+    sqlite3_stmt *stmt = NULL;
+    int new_id = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, q->content, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, q->option_a, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, q->option_b, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 4, q->option_c, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 5, q->option_d, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 6, q->correct_option, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 7, q->explanation, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 8, (norm_cat && strcasecmp(norm_cat, "ALL") != 0) ? norm_cat : q->category, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 9, q->difficulty, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 10, strlen(q->created_by) > 0 ? q->created_by : "system", -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 11, q->is_public ? 1 : 0);
+        sqlite3_bind_int64(stmt, 12, (long long)time(NULL) * 1000);
+        if (sqlite3_step(stmt) == SQLITE_DONE) {
+            new_id = (int)sqlite3_last_insert_rowid(db);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return new_id;
+}
+
+bool db_add_question(const Question *q) {
+    return db_add_question_returning_id(q) > 0;
+}
+
+bool db_update_question(const Question *q) {
+    if (!q || q->id <= 0) return false;
+    const char *norm_cat = normalize_category(q->category);
+    pthread_mutex_lock(&db_mutex);
+    const char *sql =
+        "UPDATE questions SET content = ?, option_a = ?, option_b = ?, option_c = ?, option_d = ?, "
+        "correct_option = ?, explanation = ?, category = ?, difficulty = ?, is_public = ? "
+        "WHERE id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, q->content, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, q->option_a, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, q->option_b, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 4, q->option_c, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 5, q->option_d, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 6, q->correct_option, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 7, q->explanation, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 8, (norm_cat && strcasecmp(norm_cat, "ALL") != 0) ? norm_cat : q->category, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 9, q->difficulty, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 10, q->is_public ? 1 : 0);
+        sqlite3_bind_int(stmt, 11, q->id);
+        if (sqlite3_step(stmt) == SQLITE_DONE) {
+            ok = (sqlite3_changes(db) > 0);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return ok;
+}
+
+bool db_delete_question(int id) {
+    if (id <= 0) return false;
+    pthread_mutex_lock(&db_mutex);
+    const char *sql = "DELETE FROM questions WHERE id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(stmt, 1, id);
+        if (sqlite3_step(stmt) == SQLITE_DONE) {
+            ok = (sqlite3_changes(db) > 0);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return ok;
+}
+
+cJSON* db_get_all_users_json(void) {
+    pthread_mutex_lock(&db_mutex);
+    cJSON *arr = cJSON_CreateArray();
+    const char *sql = "SELECT id, username, display_name, email, role, created_at FROM users ORDER BY id ASC;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            cJSON *u = cJSON_CreateObject();
+            cJSON_AddNumberToObject(u, "id", sqlite3_column_int(stmt, 0));
+            cJSON_AddStringToObject(u, "username", safe_col_text(stmt, 1));
+            cJSON_AddStringToObject(u, "displayName", safe_col_text(stmt, 2));
+            cJSON_AddStringToObject(u, "email", safe_col_text(stmt, 3));
+            cJSON_AddStringToObject(u, "role", safe_col_text(stmt, 4));
+            cJSON_AddNumberToObject(u, "createdAt", (double)sqlite3_column_int64(stmt, 5));
+            cJSON_AddItemToArray(arr, u);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return arr;
+}
+
+bool db_set_user_role(const char *username, const char *new_role, char **out_error) {
+    if (!username || strlen(username) == 0 || !new_role) {
+        if (out_error) *out_error = strdup("Username and role are required.");
+        return false;
+    }
+    const char *canonical_role = NULL;
+    if (strcasecmp(new_role, "STUDENT") == 0) canonical_role = "STUDENT";
+    else if (strcasecmp(new_role, "TEACHER") == 0) canonical_role = "TEACHER";
+    else if (strcasecmp(new_role, "ADMIN") == 0) canonical_role = "ADMIN";
+    else {
+        if (out_error) *out_error = strdup("Invalid role! Must be STUDENT, TEACHER, or ADMIN.");
+        return false;
+    }
+
+    pthread_mutex_lock(&db_mutex);
+    sqlite3_stmt *chk = NULL;
+    bool exists = false;
+    if (sqlite3_prepare_v2(db, "SELECT id FROM users WHERE username = ? COLLATE NOCASE;", -1, &chk, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(chk, 1, username, -1, SQLITE_STATIC);
+        if (sqlite3_step(chk) == SQLITE_ROW) exists = true;
+        sqlite3_finalize(chk);
+    }
+    if (!exists) {
+        pthread_mutex_unlock(&db_mutex);
+        if (out_error) *out_error = strdup("User not found.");
+        return false;
+    }
+
+    sqlite3_stmt *upd = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, "UPDATE users SET role = ? WHERE username = ? COLLATE NOCASE;", -1, &upd, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(upd, 1, canonical_role, -1, SQLITE_STATIC);
+        sqlite3_bind_text(upd, 2, username, -1, SQLITE_STATIC);
+        if (sqlite3_step(upd) == SQLITE_DONE) ok = true;
+        sqlite3_finalize(upd);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    if (!ok && out_error) *out_error = strdup("Failed to update user role.");
+    return ok;
 }

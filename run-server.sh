@@ -8,5 +8,7 @@ echo "==================================================="
 cd "$SCRIPT_DIR/server_c"
 make
 
-echo "Starting C Server on Port 8888..."
-./server 8888 ../exam_system.db
+PORT="${1:-8888}"
+DB_PATH="${2:-../exam_system.db}"
+echo "Starting C Server on Port $PORT..."
+exec ./server "$PORT" "$DB_PATH"

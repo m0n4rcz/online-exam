@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <pthread.h>
 
 static pthread_mutex_t send_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -21,12 +22,23 @@ static pthread_mutex_t send_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool send_all(int socket_fd, const void *buf, size_t len) {
     const char *ptr = (const char *)buf;
     size_t total_sent = 0;
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
     while (total_sent < len) {
-        int n = send(socket_fd, ptr + total_sent, (int)(len - total_sent), 0);
-        if (n <= 0) {
+        int n = send(socket_fd, ptr + total_sent, (int)(len - total_sent), flags);
+        if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
             return false;
         }
-        total_sent += n;
+        if (n == 0) {
+            return false;
+        }
+        total_sent += (size_t)n;
     }
     return true;
 }
@@ -37,10 +49,16 @@ static bool recv_all(int socket_fd, void *buf, size_t len) {
     size_t total_read = 0;
     while (total_read < len) {
         int n = recv(socket_fd, ptr + total_read, (int)(len - total_read), 0);
-        if (n <= 0) {
+        if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        if (n == 0) {
             return false; // Connection closed or error
         }
-        total_read += n;
+        total_read += (size_t)n;
     }
     return true;
 }
@@ -143,6 +161,10 @@ const char* opcode_to_string(uint16_t opcode) {
         case OP_LOGOUT_RES:         return "LOGOUT_RES (0x1006)";
         case OP_UPDATE_PROFILE_REQ: return "UPDATE_PROFILE_REQ (0x1007)";
         case OP_UPDATE_PROFILE_RES: return "UPDATE_PROFILE_RES (0x1008)";
+        case OP_USER_LIST_REQ:      return "USER_LIST_REQ (0x1010)";
+        case OP_USER_LIST_RES:      return "USER_LIST_RES (0x1011)";
+        case OP_USER_SET_ROLE_REQ:  return "USER_SET_ROLE_REQ (0x1012)";
+        case OP_USER_SET_ROLE_RES:  return "USER_SET_ROLE_RES (0x1013)";
         case OP_CREATE_ROOM_REQ:    return "CREATE_ROOM_REQ (0x2001)";
         case OP_CREATE_ROOM_RES:    return "CREATE_ROOM_RES (0x2002)";
         case OP_JOIN_ROOM_REQ:      return "JOIN_ROOM_REQ (0x2003)";
@@ -173,6 +195,7 @@ const char* opcode_to_string(uint16_t opcode) {
         case OP_EVENT_EXAM_TICK:    return "EVENT_EXAM_TICK (0x3010)";
         case OP_EVENT_PARTICIPANT_SUBMITTED: return "EVENT_PARTICIPANT_SUBMITTED (0x3011)";
         case OP_CHEAT_ALERT:        return "CHEAT_ALERT (0x3012)";
+        case OP_EVENT_CHEAT_ALERT:  return "EVENT_CHEAT_ALERT (0x3013)";
         case OP_PRACTICE_REQ:       return "PRACTICE_REQ (0x4001)";
         case OP_PRACTICE_RES:       return "PRACTICE_RES (0x4002)";
         case OP_PRACTICE_SUBMIT_REQ:return "PRACTICE_SUBMIT_REQ (0x4003)";
@@ -181,6 +204,12 @@ const char* opcode_to_string(uint16_t opcode) {
         case OP_GET_LOGS_RES:       return "GET_LOGS_RES (0x5002)";
         case OP_QUESTION_LIST_REQ:  return "QUESTION_LIST_REQ (0x5010)";
         case OP_QUESTION_LIST_RES:  return "QUESTION_LIST_RES (0x5011)";
+        case OP_QUESTION_ADD_REQ:   return "QUESTION_ADD_REQ (0x5012)";
+        case OP_QUESTION_ADD_RES:   return "QUESTION_ADD_RES (0x5013)";
+        case OP_QUESTION_UPDATE_REQ:return "QUESTION_UPDATE_REQ (0x5014)";
+        case OP_QUESTION_UPDATE_RES:return "QUESTION_UPDATE_RES (0x5015)";
+        case OP_QUESTION_DELETE_REQ:return "QUESTION_DELETE_REQ (0x5016)";
+        case OP_QUESTION_DELETE_RES:return "QUESTION_DELETE_RES (0x5017)";
         case OP_USER_HISTORY_REQ:   return "USER_HISTORY_REQ (0x6001)";
         case OP_USER_HISTORY_RES:   return "USER_HISTORY_RES (0x6002)";
         case OP_USER_STATS_REQ:     return "USER_STATS_REQ (0x6003)";

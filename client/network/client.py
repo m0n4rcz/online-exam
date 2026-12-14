@@ -18,6 +18,8 @@ from client.network.protocol import (
     OP_LOGOUT_REQ, OP_LOGOUT_RES,
     OP_UPDATE_PROFILE_REQ, OP_UPDATE_PROFILE_RES,
     OP_SESSION_CHECK_REQ, OP_SESSION_CHECK_RES,
+    OP_USER_LIST_REQ, OP_USER_LIST_RES,
+    OP_USER_SET_ROLE_REQ, OP_USER_SET_ROLE_RES,
     OP_ROOM_LIST_REQ, OP_ROOM_LIST_RES,
     OP_COMPLETED_ROOM_RESULT_REQ, OP_COMPLETED_ROOM_RESULT_RES,
     OP_CREATE_ROOM_REQ, OP_CREATE_ROOM_RES,
@@ -32,10 +34,14 @@ from client.network.protocol import (
     OP_SUBMIT_ANSWER_REQ, OP_SUBMIT_ANSWER_RES,
     OP_SUBMIT_EXAM_REQ, OP_EXAM_RESULT_RES,
     OP_EVENT_EXAM_TICK, OP_EVENT_PARTICIPANT_SUBMITTED, OP_EVENT_EXAM_ENDED,
-    OP_CHEAT_ALERT,
+    OP_CHEAT_ALERT, OP_EVENT_CHEAT_ALERT,
     OP_PRACTICE_REQ, OP_PRACTICE_RES,
     OP_PRACTICE_SUBMIT_REQ, OP_PRACTICE_RESULT_RES,
     OP_GET_LOGS_REQ, OP_GET_LOGS_RES,
+    OP_QUESTION_LIST_REQ, OP_QUESTION_LIST_RES,
+    OP_QUESTION_ADD_REQ, OP_QUESTION_ADD_RES,
+    OP_QUESTION_UPDATE_REQ, OP_QUESTION_UPDATE_RES,
+    OP_QUESTION_DELETE_REQ, OP_QUESTION_DELETE_RES,
     OP_USER_HISTORY_REQ, OP_USER_HISTORY_RES,
     OP_USER_STATS_REQ, OP_USER_STATS_RES,
     OP_LEADERBOARD_REQ, OP_LEADERBOARD_RES,
@@ -138,6 +144,10 @@ class NetworkClient:
         self._connected = False
         self._conn_gen += 1
         if self._socket:
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
             try:
                 self._socket.close()
             except Exception:
@@ -388,7 +398,7 @@ class NetworkClient:
 
     def create_room(self, room_name: str, duration_minutes: int, question_count: int,
                     topic: str, difficulty: str, max_participants: int = 30,
-                    room_password: str = "") -> Dict[str, Any]:
+                    room_password: str = "", question_scope: str = "ALL") -> Dict[str, Any]:
         payload = {
             "roomName": room_name,
             "durationMinutes": duration_minutes,
@@ -396,7 +406,8 @@ class NetworkClient:
             "topic": topic,
             "difficulty": difficulty,
             "maxParticipants": max_participants,
-            "roomPassword": room_password
+            "roomPassword": room_password,
+            "questionScope": question_scope
         }
         res = self.send_request(OP_CREATE_ROOM_REQ, payload, OP_CREATE_ROOM_RES)
         if res.get("success"):
@@ -423,8 +434,9 @@ class NetworkClient:
             self.current_room_code = None
         return res
 
-    def host_end_exam(self) -> Dict[str, Any]:
-        return self.send_request(OP_HOST_END_EXAM_REQ, {}, OP_HOST_END_EXAM_RES, timeout=5.0)
+    def host_end_exam(self, room_code: Optional[str] = None) -> Dict[str, Any]:
+        payload = {"roomCode": room_code} if room_code else {}
+        return self.send_request(OP_HOST_END_EXAM_REQ, payload, OP_HOST_END_EXAM_RES, timeout=5.0)
 
     def send_room_chat(self, message: str):
         self.send_packet(OP_ROOM_CHAT_REQ, {"message": message})
@@ -485,6 +497,35 @@ class NetworkClient:
     def get_activity_logs(self) -> List[Dict[str, Any]]:
         res = self.send_request(OP_GET_LOGS_REQ, {}, OP_GET_LOGS_RES)
         return res if isinstance(res, list) else res.get("data", [])
+
+    # Question Bank CRUD (TEACHER / ADMIN)
+    def get_questions(self, category: str = "ALL", difficulty: str = "ALL",
+                      mine_only: bool = False, author_filter: str = "") -> List[Dict[str, Any]]:
+        payload = {
+            "category": category,
+            "difficulty": difficulty,
+            "mineOnly": mine_only,
+            "authorFilter": author_filter,
+        }
+        res = self.send_request(OP_QUESTION_LIST_REQ, payload, OP_QUESTION_LIST_RES)
+        return res.get("questions", []) if isinstance(res, dict) else []
+
+    def add_question(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        return self.send_request(OP_QUESTION_ADD_REQ, data, OP_QUESTION_ADD_RES)
+
+    def update_question(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        return self.send_request(OP_QUESTION_UPDATE_REQ, data, OP_QUESTION_UPDATE_RES)
+
+    def delete_question(self, question_id: int) -> Dict[str, Any]:
+        return self.send_request(OP_QUESTION_DELETE_REQ, {"id": question_id}, OP_QUESTION_DELETE_RES)
+
+    # Admin User Management (ADMIN ONLY)
+    def get_users(self) -> List[Dict[str, Any]]:
+        res = self.send_request(OP_USER_LIST_REQ, {}, OP_USER_LIST_RES)
+        return res.get("users", []) if isinstance(res, dict) else []
+
+    def set_user_role(self, username: str, role: str) -> Dict[str, Any]:
+        return self.send_request(OP_USER_SET_ROLE_REQ, {"username": username, "role": role}, OP_USER_SET_ROLE_RES)
 
     def ping(self) -> Dict[str, Any]:
         return self.send_request(OP_PING, {}, OP_PONG, timeout=4.0)

@@ -8,7 +8,8 @@ from typing import Dict, Any, Callable
 from client.ui import theme
 
 class RoomCard(ctk.CTkFrame):
-    def __init__(self, master, room_data: Dict[str, Any], card_index: int, on_enter: Callable[[Dict[str, Any]], None], **kwargs):
+    def __init__(self, master, room_data: Dict[str, Any], card_index: int, on_enter: Callable[[Dict[str, Any]], None],
+                 is_admin: bool = False, on_admin_end: Callable[[Dict[str, Any]], None] = None, **kwargs):
         super().__init__(
             master, 
             fg_color=theme.SURFACE_COLOR, 
@@ -20,6 +21,8 @@ class RoomCard(ctk.CTkFrame):
         )
         self.room_data = room_data
         self.on_enter = on_enter
+        self.is_admin = is_admin
+        self.on_admin_end = on_admin_end
         self.cover = theme.get_cover_for_index(card_index)
         
         self._build_ui()
@@ -66,7 +69,7 @@ class RoomCard(ctk.CTkFrame):
         ctk.CTkLabel(
             top_row,
             text=st_text,
-            font=("Segoe UI", 10, "bold"),
+            font=(theme.FONT_FAMILY, 10, "bold"),
             fg_color=st_bg,
             text_color=st_fg,
             corner_radius=6,
@@ -124,6 +127,8 @@ class RoomCard(ctk.CTkFrame):
         part_text = f"Thí sinh: {curr_p}/{max_p}"
         if has_pass:
             part_text += "  •  Có mật khẩu"
+        if (self.room_data.get("questionScope") or "ALL").upper() == "MINE":
+            part_text += "  •  Đề riêng GV"
         ctk.CTkLabel(
             meta_inner,
             text=part_text,
@@ -133,12 +138,21 @@ class RoomCard(ctk.CTkFrame):
         ).pack(fill="x", pady=(2, 0))
 
         # 3. Bottom Action Button
+        btn_cmd = lambda: self.on_enter(self.room_data)
         if status == "IN_PROGRESS":
-            btn_text = "Đang trong giờ thi"
-            btn_fg = theme.SURFACE_ALT
-            btn_tc = theme.TEXT_MUTED[0]
-            btn_hover = theme.SURFACE_ALT
-            btn_state = "disabled"
+            if self.is_admin and self.on_admin_end:
+                btn_text = "Kết thúc phòng (Admin)"
+                btn_fg = theme.GOOGLE_RED
+                btn_tc = "#ffffff"
+                btn_hover = theme.GOOGLE_RED_HOVER
+                btn_state = "normal"
+                btn_cmd = lambda: self.on_admin_end(self.room_data)
+            else:
+                btn_text = "Đang trong giờ thi"
+                btn_fg = theme.SURFACE_ALT
+                btn_tc = theme.TEXT_MUTED[0]
+                btn_hover = theme.SURFACE_ALT
+                btn_state = "disabled"
         elif status == "FINISHED":
             btn_text = "Xem kết quả"
             btn_fg = theme.SURFACE_ALT
@@ -162,6 +176,6 @@ class RoomCard(ctk.CTkFrame):
             state=btn_state,
             corner_radius=8,
             height=36,
-            command=lambda: self.on_enter(self.room_data)
+            command=btn_cmd
         )
         action_btn.pack(fill="x", side="bottom")

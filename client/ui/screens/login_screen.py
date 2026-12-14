@@ -39,7 +39,7 @@ class LoginScreen(ctk.CTkFrame):
         logo_badge = ctk.CTkLabel(
             logo_box,
             text="HE",
-            font=("Segoe UI", 14, "bold"),
+            font=(theme.FONT_FAMILY, 14, "bold"),
             width=36,
             height=36,
             corner_radius=8,
@@ -51,7 +51,7 @@ class LoginScreen(ctk.CTkFrame):
         title = ctk.CTkLabel(
             logo_box,
             text="HUST Exam",
-            font=("Segoe UI", 22, "bold"),
+            font=(theme.FONT_FAMILY, 22, "bold"),
             text_color=theme.TEXT_PRIMARY
         )
         title.pack(side="left")

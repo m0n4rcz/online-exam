@@ -115,12 +115,45 @@ void session_set_room(int socket_fd, const char *room_code) {
     pthread_mutex_unlock(&session_mutex);
 }
 
+void session_update_role_by_username(const char *username, const char *new_role) {
+    if (!username || !new_role) return;
+    pthread_mutex_lock(&session_mutex);
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (sessions[i].socket_fd != -1 && sessions[i].is_authenticated) {
+            if (strcasecmp(sessions[i].user.username, username) == 0) {
+                memset(sessions[i].user.role, 0, sizeof(sessions[i].user.role));
+                strncpy(sessions[i].user.role, new_role, sizeof(sessions[i].user.role) - 1);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&session_mutex);
+}
+
 void session_create_token(const char *username, char *out_token, size_t max_len) {
     if (!username || !out_token || max_len < 33) return;
     static const char hex[] = "0123456789abcdef";
     char tok[33];
-    for (int i = 0; i < 32; i++) {
-        tok[i] = hex[rand() % 16];
+    unsigned char rnd[16];
+    bool have_urandom = false;
+#ifndef _WIN32
+    FILE *urand = fopen("/dev/urandom", "rb");
+    if (urand) {
+        if (fread(rnd, 1, sizeof(rnd), urand) == sizeof(rnd)) {
+            have_urandom = true;
+        }
+        fclose(urand);
+    }
+#endif
+    if (have_urandom) {
+        for (int i = 0; i < 16; i++) {
+            tok[i * 2] = hex[(rnd[i] >> 4) & 0x0F];
+            tok[i * 2 + 1] = hex[rnd[i] & 0x0F];
+        }
+    } else {
+        for (int i = 0; i < 32; i++) {
+            tok[i] = hex[rand() % 16];
+        }
     }
     tok[32] = '\0';
 

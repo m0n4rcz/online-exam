@@ -11,7 +11,8 @@ import customtkinter as ctk
 from typing import Callable, Dict, Any, List, Optional
 from client.network.client import NetworkClient
 from client.network.protocol import (
-    OP_EVENT_EXAM_TICK, OP_EVENT_PARTICIPANT_SUBMITTED, OP_EVENT_EXAM_ENDED, OP_EXAM_RESULT_RES
+    OP_EVENT_EXAM_TICK, OP_EVENT_PARTICIPANT_SUBMITTED, OP_EVENT_EXAM_ENDED,
+    OP_EXAM_RESULT_RES, OP_EVENT_CHEAT_ALERT
 )
 from client.ui import theme
 from client.ui.components.question_nav import QuestionNavPalette
@@ -39,10 +40,17 @@ class ExamScreen(ctk.CTkFrame):
         self.is_submitted = False
         self._destroyed = False
         self._reconnecting = False
-        self.cheat_warnings = 0
+        self._dialog_open = False
+        host_user = (exam_data.get("hostUsername") or "").lower()
+        curr_user = (network.current_user.get("username") or "").lower() if network.current_user else ""
+        self.is_host = bool(not is_practice and host_user and host_user == curr_user)
+        self.cheat_warnings = int(exam_data.get("cheatWarnings", 0) or 0)
+        self.proctor_alert_count = 0
         self.max_cheat_warnings = 3
         self._last_focus_loss = 0.0
+        self._last_cheat_event = 0.0
         self._focus_bind_id = None
+        self._unmap_bind_id = None
         self._copy_bind_ids = []
 
         self._build_ui()
@@ -71,13 +79,27 @@ class ExamScreen(ctk.CTkFrame):
             self.network.add_listener(OP_EVENT_EXAM_TICK, self._on_exam_tick)
             self.network.add_listener(OP_EVENT_PARTICIPANT_SUBMITTED, self._on_participant_submitted)
             self.network.add_listener(OP_EVENT_EXAM_ENDED, self._on_exam_ended)
+            self.network.add_listener(OP_EVENT_CHEAT_ALERT, self._on_cheat_alert_event)
+            self.network.add_listener(OP_EXAM_RESULT_RES, self._on_server_pushed_result)
             self.network.add_connection_listener(self._on_exam_connection_change)
-            top = self.winfo_toplevel()
-            self._focus_bind_id = top.bind("<FocusOut>", self._on_window_focus_out, add="+")
-            self._copy_bind_ids = [
-                ("<Control-c>", top.bind("<Control-c>", lambda e: "break", add="+")),
-                ("<Control-C>", top.bind("<Control-C>", lambda e: "break", add="+")),
-            ]
+            if not self.is_host:
+                top = self.winfo_toplevel()
+                self._focus_bind_id = top.bind("<FocusOut>", self._on_window_focus_out, add="+")
+                self._unmap_bind_id = top.bind("<Unmap>", self._on_window_minimized, add="+")
+                blocked_seqs = [
+                    "<Control-c>", "<Control-C>",
+                    "<Control-v>", "<Control-V>",
+                    "<Control-x>", "<Control-X>",
+                    "<Control-a>", "<Control-A>",
+                    "<Print>",
+                ]
+                self._copy_bind_ids = [
+                    (seq, top.bind(seq, lambda e, s=seq: self._on_blocked_shortcut(s), add="+"))
+                    for seq in blocked_seqs
+                ]
+                self._copy_bind_ids.append(
+                    ("<Button-3>", top.bind("<Button-3>", lambda e: "break", add="+"))
+                )
 
     def cleanup(self):
         self._destroyed = True
@@ -85,12 +107,17 @@ class ExamScreen(ctk.CTkFrame):
             self.network.remove_listener(OP_EVENT_EXAM_TICK, self._on_exam_tick)
             self.network.remove_listener(OP_EVENT_PARTICIPANT_SUBMITTED, self._on_participant_submitted)
             self.network.remove_listener(OP_EVENT_EXAM_ENDED, self._on_exam_ended)
+            self.network.remove_listener(OP_EVENT_CHEAT_ALERT, self._on_cheat_alert_event)
+            self.network.remove_listener(OP_EXAM_RESULT_RES, self._on_server_pushed_result)
             self.network.remove_connection_listener(self._on_exam_connection_change)
             try:
                 top = self.winfo_toplevel()
                 if self._focus_bind_id:
                     top.unbind("<FocusOut>", self._focus_bind_id)
                     self._focus_bind_id = None
+                if self._unmap_bind_id:
+                    top.unbind("<Unmap>", self._unmap_bind_id)
+                    self._unmap_bind_id = None
                 for seq, bid in self._copy_bind_ids:
                     top.unbind(seq, bid)
                 self._copy_bind_ids = []
@@ -138,6 +165,9 @@ class ExamScreen(ctk.CTkFrame):
         if "secondsRemaining" in res:
             self.seconds_remaining = res["secondsRemaining"]
             self._update_timer_ui(self.seconds_remaining)
+        if "cheatWarnings" in res:
+            self.cheat_warnings = int(res["cheatWarnings"] or 0)
+            self._refresh_cheat_badge()
         self.progress_lbl.configure(text=f"Câu {self.current_idx + 1} / {self.total_q}")
         show_toast(self, "Đã khôi phục kết nối và đồng bộ bài làm!")
 
@@ -152,36 +182,110 @@ class ExamScreen(ctk.CTkFrame):
         if not self._destroyed:
             self.progress_lbl.configure(text="Không thể tự kết nối lại. Vui lòng đăng nhập lại để tiếp tục.")
 
-    def _on_window_focus_out(self, event):
-        if self.is_practice or self.is_submitted:
+    def _report_cheat_event(self, reason: str, cooldown: float = 2.0):
+        if self.is_practice or self.is_submitted or self.is_host or self._destroyed or self._dialog_open:
+            return
+        now = time.time()
+        if now - self._last_cheat_event < cooldown:
+            return
+        self._last_cheat_event = now
+        threading.Thread(
+            target=self.network.send_cheat_alert,
+            args=(reason, self.cheat_warnings + 1),
+            daemon=True
+        ).start()
+
+    def _on_blocked_shortcut(self, seq: str):
+        self._report_cheat_event(f"SHORTCUT_BLOCKED:{seq}", cooldown=3.0)
+        return "break"
+
+    def _on_window_minimized(self, event):
+        if self.is_practice or self.is_submitted or self.is_host or self._destroyed or self._dialog_open:
             return
         try:
             top = self.winfo_toplevel()
             if event.widget is not top:
                 return
-            # focus_displayof() is None when focus leaves the entire application
+        except Exception:
+            return
+        self._report_cheat_event("WINDOW_MINIMIZED", cooldown=2.0)
+
+    def _on_window_focus_out(self, event):
+        if self.is_practice or self.is_submitted or self.is_host or self._destroyed or self._dialog_open:
+            return
+        try:
+            top = self.winfo_toplevel()
+            if event.widget is not top:
+                return
+        except Exception:
+            return
+        # Debounce 150ms to avoid false positives from X11/Wayland modal dialog transitions
+        self.after(150, self._verify_focus_still_lost)
+
+    def _verify_focus_still_lost(self):
+        if self.is_practice or self.is_submitted or self.is_host or self._destroyed or self._dialog_open:
+            return
+        try:
+            top = self.winfo_toplevel()
             if top.focus_displayof() is not None:
                 return
         except Exception:
             return
-
         now = time.time()
-        if now - self._last_focus_loss < 1.5:
+        if now - self._last_focus_loss < 2.0:
             return
         self._last_focus_loss = now
+        self._report_cheat_event("WINDOW_FOCUS_LOST", cooldown=1.5)
 
-        self.cheat_warnings += 1
-        threading.Thread(
-            target=self.network.send_cheat_alert,
-            args=("WINDOW_FOCUS_LOST", self.cheat_warnings),
-            daemon=True
-        ).start()
+    def _on_cheat_alert_event(self, data: Dict[str, Any]):
+        if self._destroyed or not isinstance(data, dict):
+            return
+        target_user = (data.get("username") or "").lower()
+        curr_user = (self.network.current_user.get("username") or "").lower() if self.network.current_user else ""
+        count = int(data.get("warningCount", 0) or 0)
+        max_w = int(data.get("maxWarnings", self.max_cheat_warnings) or self.max_cheat_warnings)
+        reason = data.get("reason", "WINDOW_FOCUS_LOST")
+        d_name = data.get("displayName") or data.get("username", "Thí sinh")
 
-        if self.cheat_warnings >= self.max_cheat_warnings:
-            show_toast(self, f"Rời màn hình thi {self.cheat_warnings} lần! Tự động nộp bài...")
-            self._execute_submit(is_early=True)
+        if target_user == curr_user and not self.is_host:
+            self.cheat_warnings = count
+            self._refresh_cheat_badge()
+            if not data.get("autoSubmitted"):
+                show_toast(self, f"Cảnh báo gian lận ({reason}) - lần {count}/{max_w}!")
+        elif self.is_host or ((self.network.current_user or {}).get("role") or "").upper() == "ADMIN":
+            self.proctor_alert_count += 1
+            self._refresh_cheat_badge()
+            suffix = " → ĐÃ THU BÀI" if data.get("autoSubmitted") else ""
+            show_toast(self, f"⚠ [Giám sát] {d_name}: {reason} ({count}/{max_w}){suffix}")
+
+    def _on_server_pushed_result(self, data: Dict[str, Any]):
+        if self._destroyed or self.is_submitted:
+            return
+        if isinstance(data, dict) and data.get("autoSubmittedByCheat"):
+            self.is_submitted = True
+            show_toast(self, "Đã tự động nộp bài do vượt quá số lần cảnh báo gian lận!")
+            self.cleanup()
+            self.on_finish(data)
+
+    def _refresh_cheat_badge(self):
+        if not hasattr(self, "cheat_badge"):
+            return
+        if self.is_host:
+            self.cheat_badge.configure(
+                text=f"Giám sát: {self.proctor_alert_count} cảnh báo",
+                fg_color=theme.GOOGLE_RED_LIGHT if self.proctor_alert_count > 0 else theme.SURFACE_ALT,
+                text_color=theme.GOOGLE_RED if self.proctor_alert_count > 0 else theme.TEXT_SECONDARY,
+            )
+            self.cheat_badge.pack(side="left", padx=(0, 10))
+        elif not self.is_practice and self.cheat_warnings > 0:
+            self.cheat_badge.configure(
+                text=f"⚠ Cảnh báo: {self.cheat_warnings}/{self.max_cheat_warnings}",
+                fg_color=theme.GOOGLE_RED_LIGHT,
+                text_color=theme.GOOGLE_RED,
+            )
+            self.cheat_badge.pack(side="left", padx=(0, 10))
         else:
-            show_toast(self, f"Cảnh báo rời màn hình thi (lần {self.cheat_warnings}/{self.max_cheat_warnings})!")
+            self.cheat_badge.pack_forget()
 
     def _build_ui(self):
         # 1. Top Exam Bar
@@ -205,6 +309,17 @@ class ExamScreen(ctk.CTkFrame):
         # Timer & Submit Button (Right)
         right_box = ctk.CTkFrame(top_inner, fg_color="transparent")
         right_box.pack(side="right")
+
+        # Anti-cheat / Proctor Badge
+        self.cheat_badge = ctk.CTkLabel(
+            right_box,
+            text="",
+            font=theme.FONT_CAPTION_BOLD,
+            corner_radius=8,
+            padx=10,
+            pady=6,
+        )
+        self._refresh_cheat_badge()
 
         # Digital Countdown Badge
         self.timer_frame = ctk.CTkFrame(right_box, fg_color=theme.SURFACE_ALT, corner_radius=10, height=42)
@@ -299,7 +414,7 @@ class ExamScreen(ctk.CTkFrame):
         self.prompt_lbl = ctk.CTkLabel(
             self.q_scroll,
             text="Nội dung câu hỏi...",
-            font=("Segoe UI", 16, "bold"),
+            font=(theme.FONT_FAMILY, 16, "bold"),
             text_color=theme.TEXT_PRIMARY,
             wraplength=640,
             justify="left",
@@ -442,7 +557,8 @@ class ExamScreen(ctk.CTkFrame):
         show_toast(self, f"Thí sinh '{user}' đã nộp bài thi!")
 
     def _confirm_host_end_exam(self):
-        ConfirmDialog(
+        self._dialog_open = True
+        dlg = ConfirmDialog(
             self.winfo_toplevel(),
             title_text="Kết thúc bài thi cho cả phòng",
             message="Tất cả thí sinh chưa nộp bài sẽ được hệ thống tự động thu bài và chấm điểm ngay lập tức. Bạn chắc chắn muốn kết thúc?",
@@ -450,6 +566,7 @@ class ExamScreen(ctk.CTkFrame):
             confirm_text="Kết thúc ngay",
             is_destructive=True
         )
+        dlg.bind("<Destroy>", lambda e: setattr(self, "_dialog_open", False), add="+")
 
     def _execute_host_end_exam(self):
         threading.Thread(target=self._async_host_end_exam, daemon=True).start()
@@ -549,15 +666,17 @@ class ExamScreen(ctk.CTkFrame):
             threading.Thread(target=self.network.submit_answer, args=(q_id, opt), daemon=True).start()
 
     def _confirm_submission(self):
+        self._dialog_open = True
         answered = len(self.selected_answers)
         msg = f"Bạn đã hoàn thành {answered}/{self.total_q} câu hỏi.\nBạn có chắc chắn muốn nộp bài thi ngay bây giờ không?"
-        ConfirmDialog(
+        dlg = ConfirmDialog(
             self.winfo_toplevel(),
             title_text="Xác nhận nộp bài thi",
             message=msg,
             on_confirm=lambda: self._execute_submit(is_early=True),
             confirm_text="Nộp bài ngay"
         )
+        dlg.bind("<Destroy>", lambda e: setattr(self, "_dialog_open", False), add="+")
 
     def _execute_submit(self, is_early: bool):
         if self.is_submitted:

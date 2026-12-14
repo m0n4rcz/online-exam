@@ -9,7 +9,7 @@ from typing import Callable, Dict, Any, List, Optional
 from client.network.client import NetworkClient
 from client.ui import theme
 from client.ui.components.room_card import RoomCard
-from client.ui.components.dialogs import CreateRoomDialog, JoinRoomDialog, RoomResultsDialog
+from client.ui.components.dialogs import CreateRoomDialog, JoinRoomDialog, RoomResultsDialog, ConfirmDialog
 from client.ui.components.toast import show_toast
 
 class RoomsScreen(ctk.CTkFrame):
@@ -139,6 +139,10 @@ class RoomsScreen(ctk.CTkFrame):
         role = (self.network.current_user or {}).get("role", "STUDENT").upper()
         return role in ("TEACHER", "ADMIN")
 
+    def _is_admin(self) -> bool:
+        role = (self.network.current_user or {}).get("role", "STUDENT").upper()
+        return role == "ADMIN"
+
     def refresh_rooms(self):
         self.room_count_lbl.configure(text="Đang làm mới...")
         threading.Thread(target=self._fetch_rooms, daemon=True).start()
@@ -222,13 +226,44 @@ class RoomsScreen(ctk.CTkFrame):
 
         # Render 3 columns responsive grid
         columns = 3
+        is_adm = self._is_admin()
         for c in range(columns):
             self.grid_container.grid_columnconfigure(c, weight=1, uniform="room_col")
         for i, room in enumerate(rooms):
             row = i // columns
             col = i % columns
-            card = RoomCard(self.grid_container, room, card_index=i, on_enter=self._handle_card_click)
+            card = RoomCard(
+                self.grid_container,
+                room,
+                card_index=i,
+                on_enter=self._handle_card_click,
+                is_admin=is_adm,
+                on_admin_end=self._confirm_admin_end_room,
+            )
             card.grid(row=row, column=col, padx=10, pady=10, sticky="nsew")
+
+    def _confirm_admin_end_room(self, room: Dict[str, Any]):
+        code = room.get("roomCode", "")
+        name = room.get("roomName", code)
+        ConfirmDialog(
+            self.winfo_toplevel(),
+            title_text=f"Kết thúc phòng thi {code}",
+            message=f"Bạn đang dùng quyền ADMIN để kết thúc phòng '{name}' ({code}).\nTất cả thí sinh đang thi sẽ bị thu bài ngay lập tức?",
+            on_confirm=lambda: self._do_admin_end_room(code),
+            confirm_text="Kết thúc phòng",
+            is_destructive=True,
+        )
+
+    def _do_admin_end_room(self, code: str):
+        def _worker():
+            try:
+                self.network.host_end_exam(code)
+                self.after(0, lambda: show_toast(self, f"ADMIN đã kết thúc phòng {code}."))
+                self.after(0, self.refresh_rooms)
+            except Exception as e:
+                err_msg = str(e)
+                self.after(0, lambda msg=err_msg: show_toast(self, f"Không thể kết thúc phòng: {msg}"))
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _open_create_dialog(self):
         CreateRoomDialog(self.winfo_toplevel(), on_create=self._do_create_room)
@@ -270,7 +305,8 @@ class RoomsScreen(ctk.CTkFrame):
                 topic=data["topic"],
                 difficulty=data["difficulty"],
                 max_participants=data["max_participants"],
-                room_password=data["room_password"]
+                room_password=data["room_password"],
+                question_scope=data.get("question_scope", "ALL")
             )
             if res.get("success"):
                 code = res.get("roomCode", "")

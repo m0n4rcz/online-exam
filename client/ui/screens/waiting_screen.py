@@ -91,7 +91,7 @@ class WaitingScreen(ctk.CTkFrame):
         ctk.CTkLabel(
             code_box,
             text=f"MÃ PHÒNG: {self.room_code}",
-            font=("Segoe UI", 14, "bold"),
+            font=(theme.FONT_FAMILY, 14, "bold"),
             text_color=theme.GOOGLE_BLUE
         ).pack(side="left", padx=12, pady=6)
 
@@ -301,6 +301,12 @@ class WaitingScreen(ctk.CTkFrame):
         txt_lbl.pack(anchor="w", padx=10, pady=(0, 6))
 
     def _on_room_update_event(self, data: Dict[str, Any]):
+        if data.get("roomStatus") == "CANCELLED":
+            self.cleanup()
+            show_toast(self, "Giảng viên đã rời phòng. Phòng thi đã bị hủy.")
+            self.on_leave()
+            return
+
         participants = data.get("participants", [])
         self.participants = participants
         self.part_count_lbl.configure(text=f"({len(participants)})")

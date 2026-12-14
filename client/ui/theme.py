@@ -3,6 +3,8 @@ Visual System & Theme Definitions for HUST Exam (CustomTkinter).
 Defines a clean, high-contrast academic palette, typography hierarchy, and semantic tokens.
 """
 
+import sys
+
 # Primary & Semantic Palette
 GOOGLE_BLUE = "#2563eb"
 GOOGLE_BLUE_HOVER = "#1d4ed8"
@@ -53,13 +55,22 @@ def get_cover_for_index(idx: int) -> dict:
     return CLASSROOM_COVERS[idx % len(CLASSROOM_COVERS)]
 
 # Typography specifications
-FONT_FAMILY = "Segoe UI"
-FONT_DISPLAY = ("Segoe UI", 20, "bold")
-FONT_TITLE = ("Segoe UI", 15, "bold")
-FONT_SUBTITLE = ("Segoe UI", 13, "bold")
-FONT_BODY = ("Segoe UI", 13)
-FONT_BODY_BOLD = ("Segoe UI", 13, "bold")
-FONT_CAPTION = ("Segoe UI", 11)
-FONT_CAPTION_BOLD = ("Segoe UI", 11, "bold")
-FONT_TIMER = ("Consolas", 18, "bold")
-FONT_SCORE = ("Segoe UI", 34, "bold")
+if sys.platform.startswith("win"):
+    FONT_FAMILY = "Segoe UI"
+    FONT_MONO = "Consolas"
+elif sys.platform == "darwin":
+    FONT_FAMILY = "SF Pro Text"
+    FONT_MONO = "Menlo"
+else:
+    FONT_FAMILY = "Noto Sans"
+    FONT_MONO = "Liberation Mono"
+
+FONT_DISPLAY = (FONT_FAMILY, 20, "bold")
+FONT_TITLE = (FONT_FAMILY, 15, "bold")
+FONT_SUBTITLE = (FONT_FAMILY, 13, "bold")
+FONT_BODY = (FONT_FAMILY, 13)
+FONT_BODY_BOLD = (FONT_FAMILY, 13, "bold")
+FONT_CAPTION = (FONT_FAMILY, 11)
+FONT_CAPTION_BOLD = (FONT_FAMILY, 11, "bold")
+FONT_TIMER = (FONT_MONO, 18, "bold")
+FONT_SCORE = (FONT_FAMILY, 34, "bold")

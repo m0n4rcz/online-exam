@@ -28,15 +28,41 @@ class LogsScreen(ctk.CTkFrame):
         inner = ctk.CTkFrame(top_bar, fg_color="transparent")
         inner.pack(fill="both", expand=True, padx=24, pady=12)
 
+        title_box = ctk.CTkFrame(inner, fg_color="transparent")
+        title_box.pack(side="left")
+
         ctk.CTkLabel(
-            inner,
+            title_box,
             text="Nhật ký hoạt động hệ thống",
             font=theme.FONT_TITLE,
             text_color=theme.TEXT_PRIMARY
-        ).pack(side="left")
+        ).pack(anchor="w")
+
+        role = ((self.network.current_user or {}).get("role") or "STUDENT").upper()
+        if role == "ADMIN":
+            sub_txt = "ADMIN: Toàn bộ nhật ký hệ thống, gian lận, phân quyền và quản lý câu hỏi."
+        elif role == "TEACHER":
+            sub_txt = "GIẢNG VIÊN: Hoạt động cá nhân, phòng thi bạn tạo và cảnh báo gian lận trong phòng của bạn."
+        else:
+            sub_txt = "SINH VIÊN: Nhật ký hoạt động cá nhân của bạn."
+        ctk.CTkLabel(title_box, text=sub_txt, font=theme.FONT_CAPTION, text_color=theme.TEXT_SECONDARY).pack(anchor="w")
+
+        right_ctrl = ctk.CTkFrame(inner, fg_color="transparent")
+        right_ctrl.pack(side="right")
+
+        self.action_filter = ctk.CTkComboBox(
+            right_ctrl,
+            values=["Tất cả", "Cảnh báo gian lận", "Quản lý câu hỏi", "Phòng thi", "Đăng nhập / Quản trị"],
+            font=theme.FONT_CAPTION_BOLD,
+            width=185,
+            height=34,
+            command=lambda v: self._render_logs(self.logs),
+        )
+        self.action_filter.set("Tất cả")
+        self.action_filter.pack(side="left", padx=(0, 8))
 
         refresh_btn = ctk.CTkButton(
-            inner,
+            right_ctrl,
             text="Làm mới",
             font=theme.FONT_BODY_BOLD,
             fg_color=theme.SURFACE_ALT,
@@ -47,7 +73,7 @@ class LogsScreen(ctk.CTkFrame):
             corner_radius=8,
             command=self.refresh_logs
         )
-        refresh_btn.pack(side="right")
+        refresh_btn.pack(side="left")
 
         # 2. Logs Scrollable List
         self.scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
@@ -72,8 +98,22 @@ class LogsScreen(ctk.CTkFrame):
         for c in self.list_container.winfo_children():
             c.destroy()
 
-        if not logs:
-            ctk.CTkLabel(self.list_container, text="Chưa có nhật ký hoạt động nào.", font=theme.FONT_BODY, text_color=theme.TEXT_SECONDARY).pack(pady=20)
+        f_choice = self.action_filter.get() if hasattr(self, "action_filter") else "Tất cả"
+        filtered = []
+        for log in logs:
+            act = (log.get("action") or "").upper()
+            if f_choice == "Cảnh báo gian lận" and "CHEAT" not in act:
+                continue
+            elif f_choice == "Quản lý câu hỏi" and "QUESTION" not in act:
+                continue
+            elif f_choice == "Phòng thi" and not any(k in act for k in ("ROOM", "EXAM", "RECONNECT")):
+                continue
+            elif f_choice == "Đăng nhập / Quản trị" and not any(k in act for k in ("LOGIN", "LOGOUT", "REGISTER", "PROFILE", "ROLE")):
+                continue
+            filtered.append(log)
+
+        if not filtered:
+            ctk.CTkLabel(self.list_container, text="Chưa có nhật ký hoạt động nào phù hợp.", font=theme.FONT_BODY, text_color=theme.TEXT_SECONDARY).pack(pady=20)
             return
 
         # Aligned grid columns
@@ -103,7 +143,7 @@ class LogsScreen(ctk.CTkFrame):
                 text_color=theme.TEXT_SECONDARY, anchor=anchor
             ).grid(row=0, column=col, sticky="ew", padx=10, pady=8)
 
-        for log in logs:
+        for log in filtered:
             row = ctk.CTkFrame(self.list_container, fg_color=theme.SURFACE_COLOR, corner_radius=6, border_width=1, border_color=theme.BORDER_SUBTLE)
             row.pack(fill="x", padx=16, pady=2)
             for col, min_w, wt in col_specs:

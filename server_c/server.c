@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <errno.h>
 #include <time.h>
 #include <pthread.h>
 
@@ -29,13 +30,15 @@
 #define DEFAULT_PORT 8888
 
 static int server_socket = -1;
-static volatile bool running = true;
+static volatile sig_atomic_t running = 1;
 
 static void handle_signal(int sig) {
     (void)sig;
-    printf("\n[SERVER] Shutdown signal received. Closing server...\n");
-    running = false;
+    running = 0;
     if (server_socket != -1) {
+#ifndef _WIN32
+        shutdown(server_socket, SHUT_RDWR);
+#endif
         close_socket(server_socket);
         server_socket = -1;
     }
@@ -105,10 +108,18 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "[FATAL] WSAStartup failed.\n");
         return 1;
     }
-#endif
-
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
+#else
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+#endif
     srand((unsigned int)time(NULL));
 
     // 1. Initialize DB, Sessions, Rooms
@@ -167,6 +178,9 @@ int main(int argc, char *argv[]) {
 
         if (client_fd < 0) {
             if (!running) break;
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
             perror("[WARN] accept() failed");
             continue;
         }
@@ -193,7 +207,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    printf("[SERVER] Cleaning up resources...\n");
+    printf("\n[SERVER] Shutdown signal received. Cleaning up resources...\n");
     db_close();
 #ifdef _WIN32
     WSACleanup();

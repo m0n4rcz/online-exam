@@ -7,3 +7,5 @@ from client.ui.screens.practice_screen import PracticeScreen
 from client.ui.screens.grades_screen import GradesScreen
 from client.ui.screens.leaderboard_screen import LeaderboardScreen
 from client.ui.screens.logs_screen import LogsScreen
+from client.ui.screens.questions_screen import QuestionsScreen
+from client.ui.screens.admin_screen import AdminScreen

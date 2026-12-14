@@ -26,6 +26,8 @@ from client.ui.screens.practice_screen import PracticeScreen
 from client.ui.screens.grades_screen import GradesScreen
 from client.ui.screens.leaderboard_screen import LeaderboardScreen
 from client.ui.screens.logs_screen import LogsScreen
+from client.ui.screens.questions_screen import QuestionsScreen
+from client.ui.screens.admin_screen import AdminScreen
 
 class ExamPortalApp(ctk.CTk):
     def __init__(self):
@@ -33,8 +35,8 @@ class ExamPortalApp(ctk.CTk):
 
         # Window Configuration
         self.title("HUST Exam - Hệ thống thi trực tuyến")
-        self.geometry("1180x760")
-        self.minsize(1060, 680)
+        self.geometry("1240x760")
+        self.minsize(1120, 680)
         
         # Clean Light Academic Theme
         ctk.set_appearance_mode("Light")
@@ -130,12 +132,16 @@ class ExamPortalApp(ctk.CTk):
             self.show_rooms_screen()
         elif tab_key == "practice":
             self.show_practice_screen()
+        elif tab_key == "questions":
+            self.show_questions_screen()
         elif tab_key == "grades":
             self.show_grades_screen()
         elif tab_key == "leaderboard":
             self.show_leaderboard_screen()
         elif tab_key == "logs":
             self.show_logs_screen()
+        elif tab_key == "admin":
+            self.show_admin_screen()
 
     def show_rooms_screen(self):
         screen = RoomsScreen(self.main_container, self.network, on_enter_room=self._on_enter_room)
@@ -160,6 +166,16 @@ class ExamPortalApp(ctk.CTk):
         screen = LogsScreen(self.main_container, self.network)
         self._switch_screen(screen)
         screen.refresh_logs()
+
+    def show_questions_screen(self):
+        screen = QuestionsScreen(self.main_container, self.network)
+        self._switch_screen(screen)
+        screen.refresh_questions()
+
+    def show_admin_screen(self):
+        screen = AdminScreen(self.main_container, self.network)
+        self._switch_screen(screen)
+        screen.refresh_users()
 
     def _on_enter_room(self, room_code: str, room_info: dict):
         self.active_room_data = room_info

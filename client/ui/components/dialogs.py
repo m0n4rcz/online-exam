@@ -7,24 +7,42 @@ import customtkinter as ctk
 from typing import Callable, Optional, Dict, Any, List
 from client.ui import theme
 
+
+def _make_modal(dialog: ctk.CTkToplevel, parent):
+    """Make a CTkToplevel modal safely across Linux (X11/Wayland) and Windows."""
+    dialog.transient(parent)
+
+    def _apply_grab(attempts: int = 15):
+        if not dialog.winfo_exists():
+            return
+        try:
+            dialog.lift()
+            dialog.focus_force()
+            dialog.grab_set()
+        except Exception:
+            if attempts > 1 and dialog.winfo_exists():
+                dialog.after(30, lambda: _apply_grab(attempts - 1))
+
+    dialog.after(10, _apply_grab)
+
+
 class CreateRoomDialog(ctk.CTkToplevel):
     def __init__(self, parent, on_create: Callable[[Dict[str, Any]], None]):
         super().__init__(parent)
         self.title("Tạo phòng thi mới")
-        self.geometry("490x610")
+        self.geometry("490x670")
         self.resizable(False, False)
         self.configure(fg_color=theme.SURFACE_COLOR)
         self.on_create = on_create
 
         # Make modal
-        self.transient(parent)
-        self.grab_set()
+        _make_modal(self, parent)
 
         self._build_ui()
         self.update_idletasks()
         # Center on parent
         x = parent.winfo_x() + (parent.winfo_width() - 490) // 2
-        y = parent.winfo_y() + (parent.winfo_height() - 610) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - 670) // 2
         self.geometry(f"+{max(0, x)}+{max(0, y)}")
 
     def _build_ui(self):
@@ -117,6 +135,17 @@ class CreateRoomDialog(ctk.CTkToplevel):
         self.pass_entry = ctk.CTkEntry(col_pass, placeholder_text="Để trống nếu công khai", height=38, font=theme.FONT_BODY)
         self.pass_entry.pack(fill="x", pady=(4, 0))
 
+        # Question Source Scope
+        ctk.CTkLabel(container, text="Nguồn câu hỏi", font=theme.FONT_BODY_BOLD, text_color=theme.TEXT_PRIMARY).pack(anchor="w")
+        self.scope_combo = ctk.CTkComboBox(
+            container,
+            values=["Tất cả câu hỏi được phép", "Chỉ câu hỏi của tôi"],
+            height=38,
+            font=theme.FONT_BODY
+        )
+        self.scope_combo.set("Tất cả câu hỏi được phép")
+        self.scope_combo.pack(fill="x", pady=(4, 10))
+
         # Error label
         self.err_lbl = ctk.CTkLabel(container, text="", font=theme.FONT_CAPTION, text_color=theme.GOOGLE_RED)
         self.err_lbl.pack(anchor="w", pady=(0, 10))
@@ -165,6 +194,7 @@ class CreateRoomDialog(ctk.CTkToplevel):
             self.err_lbl.configure(text="Số câu hỏi, thời gian và số người phải là số nguyên dương!")
             return
 
+        scope_val = "MINE" if "của tôi" in (self.scope_combo.get() or "").lower() else "ALL"
         data = {
             "room_name": name,
             "duration_minutes": dur,
@@ -172,7 +202,8 @@ class CreateRoomDialog(ctk.CTkToplevel):
             "topic": self.topic_combo.get(),
             "difficulty": self.diff_combo.get(),
             "max_participants": max_p,
-            "room_password": self.pass_entry.get().strip()
+            "room_password": self.pass_entry.get().strip(),
+            "question_scope": scope_val,
         }
         self.destroy()
         self.on_create(data)
@@ -188,8 +219,7 @@ class JoinRoomDialog(ctk.CTkToplevel):
         self.on_join = on_join
         self.initial_code = initial_code
 
-        self.transient(parent)
-        self.grab_set()
+        _make_modal(self, parent)
 
         self._build_ui()
         self.update_idletasks()
@@ -223,7 +253,7 @@ class JoinRoomDialog(ctk.CTkToplevel):
             container, 
             placeholder_text="Ví dụ: ABC123", 
             height=42, 
-            font=("Segoe UI", 16, "bold"),
+            font=(theme.FONT_FAMILY, 16, "bold"),
             justify="center"
         )
         if self.initial_code:
@@ -285,8 +315,7 @@ class ConfirmDialog(ctk.CTkToplevel):
         self.configure(fg_color=theme.SURFACE_COLOR)
         self.on_confirm = on_confirm
 
-        self.transient(parent)
-        self.grab_set()
+        _make_modal(self, parent)
 
         container = ctk.CTkFrame(self, fg_color="transparent")
         container.pack(fill="both", expand=True, padx=28, pady=24)
@@ -347,8 +376,7 @@ class RoomResultsDialog(ctk.CTkToplevel):
         self.configure(fg_color=theme.SURFACE_COLOR)
         self.room_result = room_result
 
-        self.transient(parent)
-        self.grab_set()
+        _make_modal(self, parent)
 
         self._build_ui()
         self.update_idletasks()
@@ -381,19 +409,20 @@ class RoomResultsDialog(ctk.CTkToplevel):
             ctk.CTkLabel(scroll, text="Chưa có dữ liệu điểm thi cho phòng này.", font=theme.FONT_BODY, text_color=theme.TEXT_SECONDARY).pack(pady=40)
         else:
             col_specs = [
-                (0, 55, 0),
-                (1, 190, 2),
-                (2, 100, 0),
-                (3, 100, 0),
-                (4, 80, 0),
+                (0, 50, 0),
+                (1, 170, 2),
+                (2, 90, 0),
+                (3, 85, 0),
+                (4, 75, 0),
+                (5, 70, 0),
             ]
             hdr = ctk.CTkFrame(scroll, fg_color=theme.SURFACE_ALT, corner_radius=6)
             hdr.pack(fill="x", padx=6, pady=(6, 4))
             for col, min_w, wt in col_specs:
                 hdr.grid_columnconfigure(col, minsize=min_w, weight=wt)
 
-            for col, (txt, anch) in enumerate([("Hạng", "center"), ("Thí sinh", "w"), ("Đúng / Tổng", "center"), ("Thời gian", "center"), ("Điểm", "e")]):
-                ctk.CTkLabel(hdr, text=txt, font=theme.FONT_CAPTION_BOLD, text_color=theme.TEXT_SECONDARY, anchor=anch).grid(row=0, column=col, sticky="ew", padx=8, pady=7)
+            for col, (txt, anch) in enumerate([("Hạng", "center"), ("Thí sinh", "w"), ("Đúng / Tổng", "center"), ("Thời gian", "center"), ("Vi phạm", "center"), ("Điểm", "e")]):
+                ctk.CTkLabel(hdr, text=txt, font=theme.FONT_CAPTION_BOLD, text_color=theme.TEXT_SECONDARY, anchor=anch).grid(row=0, column=col, sticky="ew", padx=6, pady=7)
 
             for row_data in results:
                 r_frame = ctk.CTkFrame(scroll, fg_color=theme.SURFACE_COLOR, corner_radius=6, border_width=1, border_color=theme.BORDER_SUBTLE)
@@ -409,14 +438,18 @@ class RoomResultsDialog(ctk.CTkToplevel):
                 total = row_data.get("totalQuestions", 0)
                 t_sec = row_data.get("timeSpentSeconds", 0)
                 mins, secs = divmod(t_sec, 60)
+                cheats = int(row_data.get("cheatCount", 0) or 0)
+                cheat_txt = f"⚠ {cheats}" if cheats > 0 else "0"
+                cheat_color = theme.GOOGLE_RED if cheats > 0 else theme.TEXT_MUTED
                 sc = row_data.get("score", 0.0)
                 sc_color = theme.CLASSROOM_GREEN if sc >= 8.0 else (theme.GOOGLE_BLUE if sc >= 5.0 else theme.GOOGLE_RED)
 
-                ctk.CTkLabel(r_frame, text=f"#{rank}", font=theme.FONT_BODY_BOLD, anchor="center", text_color=theme.TEXT_PRIMARY).grid(row=0, column=0, sticky="ew", padx=8, pady=8)
-                ctk.CTkLabel(r_frame, text=d_name, font=theme.FONT_BODY_BOLD, anchor="w", text_color=theme.TEXT_PRIMARY).grid(row=0, column=1, sticky="ew", padx=8, pady=8)
-                ctk.CTkLabel(r_frame, text=f"{correct} / {total}", font=theme.FONT_BODY, anchor="center", text_color=theme.TEXT_PRIMARY).grid(row=0, column=2, sticky="ew", padx=8, pady=8)
-                ctk.CTkLabel(r_frame, text=f"{mins:02d}:{secs:02d}", font=theme.FONT_CAPTION, anchor="center", text_color=theme.TEXT_SECONDARY).grid(row=0, column=3, sticky="ew", padx=8, pady=8)
-                ctk.CTkLabel(r_frame, text=f"{sc:.1f}", font=theme.FONT_TITLE, anchor="e", text_color=sc_color).grid(row=0, column=4, sticky="ew", padx=8, pady=8)
+                ctk.CTkLabel(r_frame, text=f"#{rank}", font=theme.FONT_BODY_BOLD, anchor="center", text_color=theme.TEXT_PRIMARY).grid(row=0, column=0, sticky="ew", padx=6, pady=8)
+                ctk.CTkLabel(r_frame, text=d_name, font=theme.FONT_BODY_BOLD, anchor="w", text_color=theme.TEXT_PRIMARY).grid(row=0, column=1, sticky="ew", padx=6, pady=8)
+                ctk.CTkLabel(r_frame, text=f"{correct} / {total}", font=theme.FONT_BODY, anchor="center", text_color=theme.TEXT_PRIMARY).grid(row=0, column=2, sticky="ew", padx=6, pady=8)
+                ctk.CTkLabel(r_frame, text=f"{mins:02d}:{secs:02d}", font=theme.FONT_CAPTION, anchor="center", text_color=theme.TEXT_SECONDARY).grid(row=0, column=3, sticky="ew", padx=6, pady=8)
+                ctk.CTkLabel(r_frame, text=cheat_txt, font=theme.FONT_CAPTION_BOLD, anchor="center", text_color=cheat_color).grid(row=0, column=4, sticky="ew", padx=6, pady=8)
+                ctk.CTkLabel(r_frame, text=f"{sc:.1f}", font=theme.FONT_TITLE, anchor="e", text_color=sc_color).grid(row=0, column=5, sticky="ew", padx=6, pady=8)
 
         ctk.CTkButton(
             container,
@@ -440,8 +473,7 @@ class ProfileDialog(ctk.CTkToplevel):
         self.user = user
         self.on_save = on_save
 
-        self.transient(parent)
-        self.grab_set()
+        _make_modal(self, parent)
 
         self._build_ui()
         self.update_idletasks()

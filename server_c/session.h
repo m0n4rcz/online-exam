@@ -33,6 +33,7 @@ ClientSession* session_get(int socket_fd);
 ClientSession* session_get_by_username(const char *username);
 void session_set_user(int socket_fd, const UserProfile *user);
 void session_set_room(int socket_fd, const char *room_code);
+void session_update_role_by_username(const char *username, const char *new_role);
 
 // Auth token lifecycle for reconnect
 void session_create_token(const char *username, char *out_token, size_t max_len);
